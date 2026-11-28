@@ -129,7 +129,7 @@ Emulador Android 14 (API 34), `emulator-5556`:
 - Notificação em cápsula visível na gaveta, com **Protegido**, **VPN local ativa**, contador, domínios e ação de parar: OK.
 - Botão de parar da notificação encerrou a VPN e removeu a notificação: OK.
 - Card **Atualizações** com switch **Atualização automática**, status da versão e **VERIFICAR AGORA**: OK.
-- Verificação sem `updates.json` publicada mostrou erro amigável; a verificação real é validada após o deploy: pendente.
+- Verificação ao vivo contra `https://snoop-apps.pages.dev/updates.json` após o deploy: retornou **Você está na versão mais recente (1.0.0)**: OK.
 
 ## Limitações
 
