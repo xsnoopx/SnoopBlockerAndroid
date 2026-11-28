@@ -2,22 +2,31 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
-## Release 1.0.2
+## Release 1.0.3
 
-- APK assinado: `dist/SnoopBlocker-1.0.2.apk`
-- Tamanho: `1.538.790` bytes (aprox. 1,47 MB)
-- SHA-256: `AE95A79B517974EC5B097120E05A9D7170B8E105360A343181AE3DA8CEA02812`
+- APK assinado: `dist/SnoopBlocker-1.0.3.apk`
+- Tamanho: `1.542.690` bytes (aprox. 1,47 MB)
+- SHA-256: `C24EA29F99BBE274376AB19E74644D1A4BECF74D7E871D2E8B28C9AF052753A2`
 - Pacote: `com.xsnoopx.snoopblocker`
-- Versão: `1.0.2` (versionCode `10`)
+- Versão: `1.0.3` (versionCode `11`)
 - Android mínimo: 8.0 (API 26)
 - Alvo: Android 15 (API 35)
 - Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
 - SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
 
 Página do app: <https://snoop-apps.pages.dev/#apps>  
-Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.2>
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.3>
 
 O APK de debug **não** é publicado. A release usa a mesma keystore do Snoop Gallery para permitir atualização por cima das versões futuras.
+
+## Novidades da 1.0.3
+
+### Card de doações
+
+- O card **Apoie o projeto** agora aparece logo abaixo de **MOSTRAR + OPÇÕES**, no espaço vazio da tela inicial.
+- Visual alinhado ao card de doações do site Snoop App's: fundo em gradiente, QR Code Pix, botão roxo **Doar agora**, botão dourado **Copiar código Pix**, chave Pix e botão **Falar no Discord**.
+- O QR Code abre em um diálogo ampliado, com opção de copiar o código Pix. O código copiado é o payload Pix completo, não apenas a chave.
+- O botão do Discord abre o perfil `xsnoopx` no aplicativo ou navegador padrão.
 
 ## Correções da 1.0.2
 
@@ -147,6 +156,18 @@ storeFile=E:/Projects/SnoopBlockerAndroid/keystore/snoop-release.jks
 ```
 
 O `.gitignore` já bloqueia `keystore.properties`, `keystore/`, `*.jks`, builds, imagens do emulador e artefatos de teste.
+
+## Testes da 1.0.3
+
+Emulador Android 14 (API 34), `emulator-5556`:
+
+- Instalação da release assinada 1.0.3 (versionCode 11): OK.
+- Card **Apoie o projeto** logo abaixo de **MOSTRAR + OPÇÕES**: OK.
+- QR Code Pix visível no card e no diálogo ampliado: OK.
+- **Doar agora** abriu o diálogo com QR e ação de copiar: OK.
+- **Copiar código Pix** exibiu o aviso **Código Pix copiado!**: OK.
+- **Falar no Discord** configurado para o perfil `xsnoopx`: OK.
+- Layout em 1080 × 2340, sem corte nos botões, na chave ou no rodapé do card: OK.
 
 ## Testes da 1.0.1
 

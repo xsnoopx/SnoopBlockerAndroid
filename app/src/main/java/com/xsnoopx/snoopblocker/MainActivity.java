@@ -3,6 +3,8 @@ package com.xsnoopx.snoopblocker;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -22,7 +24,10 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.SpannableString;
+import android.text.Spanned;
 import android.text.TextWatcher;
+import android.text.style.StyleSpan;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -70,6 +75,9 @@ public class MainActivity extends Activity {
 
     private static final int BG = Color.parseColor("#0E0A15");
     private static final int CARD = Color.parseColor("#191126");
+    private static final String PIX_KEY = "xsnoopx@msn.com";
+    private static final String PIX_PAYLOAD =
+            "00020126370014br.gov.bcb.pix0115xsnoopx@msn.com5204000053039865802BR5916SNOOP RADIO ETS26006BRASIL62070503***6304BC64";
     private static final int CARD_2 = Color.parseColor("#140E1F");
     private static final int BORDER = Color.parseColor("#35264D");
     private static final int TEXT = Color.parseColor("#F4EEFF");
@@ -285,6 +293,169 @@ public class MainActivity extends Activity {
         return button;
     }
 
+    private TextView gradientPill(String label, int startColor, int endColor, int foreground) {
+        TextView button = text(label, 13, foreground, true);
+        button.setGravity(Gravity.CENTER);
+        button.setMinHeight(dp(44));
+        button.setPadding(dp(12), 0, dp(12), 0);
+        button.setClickable(true);
+        button.setFocusable(true);
+        button.setElevation(dp(3));
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{startColor, endColor});
+        bg.setCornerRadius(dp(12));
+        button.setBackground(bg);
+        return button;
+    }
+
+    private void addDonateCard(LinearLayout root) {
+        LinearLayout donate = new LinearLayout(this);
+        donate.setOrientation(LinearLayout.VERTICAL);
+        donate.setPadding(dp(18), dp(16), dp(18), dp(16));
+        GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{Color.parseColor("#241335"), Color.parseColor("#141020")});
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), Color.parseColor("#3B2A58"));
+        donate.setBackground(bg);
+        LinearLayout.LayoutParams donateParams = matchWrap();
+        donateParams.setMargins(0, dp(16), 0, 0);
+        root.addView(donate, donateParams);
+
+        TextView title = text("Apoie o projeto", 18, TEXT, true);
+        donate.addView(title);
+
+        TextView description = text(
+                "Os apps são gratuitos. Se quiser ajudar a manter o servidor no ar, "
+                        + "qualquer valor faz diferença.",
+                13, MUTED, false);
+        description.setPadding(0, dp(7), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        donate.addView(description);
+
+        LinearLayout pixRow = new LinearLayout(this);
+        pixRow.setOrientation(LinearLayout.HORIZONTAL);
+        pixRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams pixRowParams = matchWrap();
+        pixRowParams.setMargins(0, dp(12), 0, 0);
+        donate.addView(pixRow, pixRowParams);
+
+        ImageView qr = new ImageView(this);
+        qr.setImageResource(R.drawable.qr_pix);
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qr.setPadding(dp(8), dp(8), dp(8), dp(8));
+        GradientDrawable qrBg = new GradientDrawable();
+        qrBg.setColor(Color.WHITE);
+        qrBg.setCornerRadius(dp(14));
+        qrBg.setStroke(dp(1), Color.parseColor("#29FFFFFF"));
+        qr.setBackground(qrBg);
+        qr.setElevation(dp(8));
+        qr.setContentDescription("Abrir QR Code Pix da Snoop App's");
+        qr.setClickable(true);
+        qr.setFocusable(true);
+        qr.setOnClickListener(v -> showPixQrDialog());
+        pixRow.addView(qr, new LinearLayout.LayoutParams(dp(118), dp(118)));
+
+        LinearLayout side = new LinearLayout(this);
+        side.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams sideParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sideParams.setMargins(dp(14), 0, 0, 0);
+        pixRow.addView(side, sideParams);
+
+        TextView donateButton = gradientPill("\uD83D\uDC9C Doar agora",
+                Color.parseColor("#B57BFF"), Color.parseColor("#5A20C6"),
+                Color.parseColor("#160B24"));
+        donateButton.setContentDescription("Doar agora por Pix");
+        donateButton.setOnClickListener(v -> showPixQrDialog());
+        side.addView(donateButton, matchWrap());
+
+        TextView copyButton = gradientPill("Copiar código Pix",
+                Color.parseColor("#FFC42E"), Color.parseColor("#E09B00"),
+                Color.parseColor("#231A00"));
+        copyButton.setContentDescription("Copiar o código Pix");
+        copyButton.setOnClickListener(v -> copyPixCode());
+        LinearLayout.LayoutParams copyParams = matchWrap();
+        copyParams.setMargins(0, dp(8), 0, 0);
+        side.addView(copyButton, copyParams);
+
+        String noteText = "Chave: " + PIX_KEY + " · qualquer valor · obrigado!";
+        SpannableString note = new SpannableString(noteText);
+        int keyStart = noteText.indexOf(PIX_KEY);
+        note.setSpan(new StyleSpan(Typeface.BOLD), keyStart, keyStart + PIX_KEY.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        TextView noteView = text(noteText, 11.5f, MUTED, false);
+        noteView.setText(note);
+        noteView.setPadding(0, dp(8), 0, 0);
+        noteView.setLineSpacing(dp(2), 1f);
+        donate.addView(noteView);
+
+        TextView discord = text("\uD83D\uDCAC Falar no Discord", 13, TEXT, true);
+        discord.setGravity(Gravity.CENTER);
+        discord.setMinHeight(dp(44));
+        discord.setPadding(dp(12), 0, dp(12), 0);
+        GradientDrawable discordBg = new GradientDrawable();
+        discordBg.setColor(Color.parseColor("#171021"));
+        discordBg.setCornerRadius(dp(12));
+        discordBg.setStroke(dp(1), BORDER);
+        discord.setBackground(discordBg);
+        discord.setClickable(true);
+        discord.setFocusable(true);
+        discord.setContentDescription("Falar no Discord");
+        discord.setOnClickListener(v -> openDiscord());
+        LinearLayout.LayoutParams discordParams = matchWrap();
+        discordParams.setMargins(0, dp(10), 0, 0);
+        donate.addView(discord, discordParams);
+    }
+
+    private void copyPixCode() {
+        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("Pix Snoop App's", PIX_PAYLOAD));
+        }
+        Toast.makeText(this, "Código Pix copiado!", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showPixQrDialog() {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(20), dp(8), dp(20), dp(4));
+
+        TextView hint = text(
+                "Escaneie com o app do seu banco ou copie o código Pix abaixo.",
+                12, MUTED, false);
+        hint.setLineSpacing(dp(2), 1f);
+        content.addView(hint);
+
+        ImageView qr = new ImageView(this);
+        qr.setImageResource(R.drawable.qr_pix);
+        qr.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        qr.setPadding(dp(10), dp(10), dp(10), dp(10));
+        GradientDrawable qrBg = new GradientDrawable();
+        qrBg.setColor(Color.WHITE);
+        qrBg.setCornerRadius(dp(16));
+        qr.setBackground(qrBg);
+        LinearLayout.LayoutParams qrParams = new LinearLayout.LayoutParams(dp(240), dp(240));
+        qrParams.gravity = Gravity.CENTER_HORIZONTAL;
+        qrParams.setMargins(0, dp(14), 0, 0);
+        content.addView(qr, qrParams);
+
+        new AlertDialog.Builder(this)
+                .setTitle("QR Code Pix")
+                .setView(content)
+                .setPositiveButton("Copiar código Pix", (dialog, which) -> copyPixCode())
+                .setNegativeButton("Fechar", null)
+                .show();
+    }
+
+    private void openDiscord() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse("https://discord.com/users/791789988315398165")));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "Não foi possível abrir o Discord.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void buildUi() {
         ScrollView scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -440,6 +611,8 @@ public class MainActivity extends Activity {
         optionsContainer = new LinearLayout(this);
         optionsContainer.setOrientation(LinearLayout.VERTICAL);
         root.addView(optionsContainer, matchWrap());
+
+        addDonateCard(root);
 
         addWhitelistCard(optionsContainer);
         addCustomBlockCard(optionsContainer);
