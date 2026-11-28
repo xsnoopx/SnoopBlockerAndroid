@@ -1,0 +1,28 @@
+# Gradle / build
+.gradle/
+build/
+app/build/
+*.apk
+*.aab
+
+# Configuração local e segredos de assinatura
+local.properties
+keystore.properties
+keystore/
+*.jks
+*.keystore
+
+# Emulador e artefatos de teste locais
+emulator2-data.img
+emulator2-data.img.qcow2
+encryptionkey.img
+encryptionkey.img.qcow2
+initrd
+modem_simulator/
+tools/
+dist/
+
+# IDE
+.idea/
+*.iml
+.DS_Store

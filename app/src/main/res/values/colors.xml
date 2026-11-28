@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="snoop_card">#15111D</color>
+    <color name="snoop_card_border">#342A43</color>
+    <color name="snoop_green">#42E59B</color>
+    <color name="snoop_red">#FF7A8A</color>
+    <color name="snoop_purple">#BB8CFF</color>
+    <color name="snoop_text">#F7F3FF</color>
+    <color name="snoop_muted">#8E829D</color>
+</resources>

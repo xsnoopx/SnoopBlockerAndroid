@@ -1,0 +1,748 @@
+package com.xsnoopx.snoopblocker;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.net.ConnectivityManager;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.ParcelFileDescriptor;
+import android.util.Log;
+import android.widget.RemoteViews;
+
+import java.io.BufferedReader;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.text.NumberFormat;
+import java.util.Arrays;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class BlockerVpnService extends VpnService {
+
+    private static final String TAG = "SnoopBlocker";
+    public static final String ACTION_START = "com.xsnoopx.snoopblocker.START";
+    public static final String ACTION_STOP = "com.xsnoopx.snoopblocker.STOP";
+    public static final String PREFS_NAME = "snoop_blocker";
+    public static final String KEY_WHITELIST = "whitelist";
+    public static final String KEY_CUSTOM_BLOCKS = "custom_blocks";
+    public static final String KEY_APPS = "vpn_apps";
+    public static final String KEY_AUTO_START = "auto_start";
+    public static final String EXTRA_KEEP_AUTO_START = "keep_auto_start";
+    public static final String EXTRA_FROM_BOOT = "from_boot";
+    private static final String CHANNEL_ID = "snoop_blocker_vpn";
+    private static final int NOTIFICATION_ID = 41;
+    private static final int MAX_HISTORY = 100;
+
+    private static volatile boolean running;
+    private static final AtomicLong blockedQueries = new AtomicLong();
+    private static volatile String lastError;
+    private static volatile int domainCount;
+    private static volatile Set<String> whitelist = Collections.emptySet();
+    private static volatile Set<String> customBlocks = Collections.emptySet();
+    private static volatile Set<String> selectedApps = Collections.emptySet();
+    private static final Object historyLock = new Object();
+    private static final LinkedHashMap<String, Integer> blockedHistory = new LinkedHashMap<>();
+
+    private ParcelFileDescriptor tun;
+    private FileInputStream input;
+    private FileOutputStream output;
+    private Thread reader;
+    private volatile boolean stopping;
+    private volatile boolean starting;
+    private volatile boolean startFromBoot;
+    private HashSet<String> blockedDomains;
+    private InetAddress upstreamDns;
+    private NotificationManager notificationManager;
+    private SharedPreferences prefs;
+
+    public static boolean isRunning() {
+        return running;
+    }
+
+    public static long blockedCount() {
+        return blockedQueries.get();
+    }
+
+    public static String lastError() {
+        return lastError;
+    }
+
+    public static int domainCount() {
+        return domainCount;
+    }
+
+    public static Set<String> selectedApps() {
+        return selectedApps;
+    }
+
+    public static Map<String, Integer> blockedHistorySnapshot() {
+        synchronized (historyLock) {
+            return new LinkedHashMap<>(blockedHistory);
+        }
+    }
+
+    public static void clearBlockedHistory() {
+        synchronized (historyLock) {
+            blockedHistory.clear();
+        }
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        loadWhitelist();
+        loadCustomBlocks();
+        loadSelectedApps();
+        createChannel();
+    }
+
+    private void createChannel() {
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(
+                    CHANNEL_ID, "Snoop Blocker VPN", NotificationManager.IMPORTANCE_LOW);
+            channel.setDescription("Mantém o bloqueio de DNS ativo.");
+            channel.setShowBadge(false);
+            notificationManager.createNotificationChannel(channel);
+        }
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent == null ? ACTION_START : intent.getAction();
+        if (ACTION_STOP.equals(action)) {
+            boolean keepAutoStart = intent != null
+                    && intent.getBooleanExtra(EXTRA_KEEP_AUTO_START, false);
+            lastError = null;
+            stopVpn();
+            if (!keepAutoStart && prefs != null) {
+                prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
+            }
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        startFromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
+        startInForeground(buildNotification("Iniciando", "Carregando a lista de domínios..."));
+        if (running || starting || (reader != null && reader.isAlive())) return START_STICKY;
+
+        lastError = null;
+        stopping = false;
+        starting = true;
+        new Thread(this::startVpn, "snoop-vpn-start").start();
+        return START_STICKY;
+    }
+
+    private void startInForeground(Notification notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfoCompat.SPECIAL_USE);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+    }
+
+    private static final class ServiceInfoCompat {
+        static final int SPECIAL_USE = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+    }
+
+    private void startVpn() {
+        try {
+            if (blockedDomains == null) loadBlocklist();
+            loadWhitelist();
+            loadCustomBlocks();
+            loadSelectedApps();
+            if (stopping) return;
+
+            upstreamDns = chooseUpstreamDns();
+            int attempts = startFromBoot ? 30 : 1;
+            for (int attempt = 0; attempt < attempts && !stopping; attempt++) {
+                Intent prepare = VpnService.prepare(this);
+                if (prepare != null) {
+                    Log.w(TAG, "VPN aguardando autorização do usuário");
+                }
+                Builder builder = new Builder();
+                builder.setSession("Snoop Blocker");
+                builder.addAddress("10.111.222.2", 32);
+                builder.addDnsServer("10.111.222.1");
+                builder.addRoute("10.111.222.1", 32);
+                builder.setMtu(1500);
+                builder.setBlocking(true);
+
+                int allowedApps = 0;
+                for (String packageName : selectedApps) {
+                    try {
+                        builder.addAllowedApplication(packageName);
+                        allowedApps++;
+                    } catch (PackageManager.NameNotFoundException e) {
+                        Log.w(TAG, "App selecionado não está instalado: " + packageName);
+                    }
+                }
+                Log.i(TAG, "Apps na VPN: " + (selectedApps.isEmpty()
+                        ? "todos"
+                        : allowedApps + " de " + selectedApps.size() + " selecionado(s)"));
+
+                tun = builder.establish();
+                if (tun != null) break;
+                if (attempt < attempts - 1) {
+                    Log.w(TAG, "VPN ainda não autorizada; nova tentativa em 10s");
+                    try {
+                        Thread.sleep(10000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            if (stopping) return;
+            if (tun == null) {
+                throw new IOException("O Android não autorizou a interface VPN.");
+            }
+
+            input = new FileInputStream(tun.getFileDescriptor());
+            output = new FileOutputStream(tun.getFileDescriptor());
+            blockedQueries.set(0);
+            clearBlockedHistory();
+            running = true;
+            lastError = null;
+            prefs.edit().putBoolean("running", true).apply();
+            updateNotification("Protegido", "VPN local ativa");
+
+            reader = new Thread(this::readLoop, "snoop-dns-reader");
+            reader.start();
+        } catch (Exception e) {
+            Log.e(TAG, "Falha ao iniciar VPN", e);
+            lastError = e.getMessage() == null ? "Não foi possível iniciar a VPN." : e.getMessage();
+            running = false;
+            prefs.edit().putBoolean("running", false).apply();
+            closeTun();
+            if (notificationManager != null) {
+                notificationManager.notify(NOTIFICATION_ID,
+                        buildNotification("Falha ao iniciar", lastError));
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            stopSelf();
+        } finally {
+            starting = false;
+        }
+    }
+
+    private void loadBlocklist() throws IOException {
+        HashSet<String> domains = new HashSet<>(220000);
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                getAssets().open("snoop-dns.txt"), StandardCharsets.UTF_8), 65536)) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                line = line.trim().toLowerCase(Locale.US);
+                if (line.isEmpty() || line.startsWith("#")) continue;
+                if (line.endsWith(".")) line = line.substring(0, line.length() - 1);
+                if (!line.isEmpty()) domains.add(line);
+            }
+        }
+        blockedDomains = domains;
+        domainCount = domains.size();
+        Log.i(TAG, "Lista DNS carregada: " + domainCount + " domínios");
+    }
+
+    private InetAddress chooseUpstreamDns() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                LinkProperties properties = cm.getLinkProperties(active);
+                if (properties != null) {
+                    for (InetAddress address : properties.getDnsServers()) {
+                        if (address instanceof Inet4Address
+                                && !address.isAnyLocalAddress()
+                                && !address.isLoopbackAddress()) {
+                            Log.i(TAG, "DNS upstream: " + address.getHostAddress());
+                            return address;
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Não foi possível ler o DNS do sistema", e);
+        }
+        try {
+            return InetAddress.getByName("1.1.1.1");
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private void readLoop() {
+        byte[] packet = new byte[32767];
+        try {
+            while (running) {
+                int length = input.read(packet);
+                if (length <= 0) continue;
+                byte[] response = handlePacket(packet, length);
+                if (response != null) {
+                    output.write(response);
+                }
+            }
+        } catch (IOException e) {
+            if (running && !stopping) {
+                Log.e(TAG, "Leitura da VPN terminou", e);
+                lastError = "A VPN foi interrompida pelo Android.";
+            }
+        } finally {
+            if (running) {
+                running = false;
+                closeTun();
+                prefs.edit().putBoolean("running", false).apply();
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE);
+                } catch (Exception ignored) {
+                }
+                stopSelf();
+            }
+        }
+    }
+
+    private byte[] handlePacket(byte[] packet, int length) {
+        if (length < 28) return null;
+        int version = (packet[0] >> 4) & 0x0F;
+        if (version != 4) return null;
+        int ihl = (packet[0] & 0x0F) * 4;
+        if (ihl < 20 || length < ihl + 8) return null;
+        if ((packet[9] & 0xFF) != 17) return null;
+
+        int totalLength = ((packet[2] & 0xFF) << 8) | (packet[3] & 0xFF);
+        int end = totalLength > 0 ? Math.min(length, totalLength) : length;
+        if (end < ihl + 8) return null;
+
+        int srcPort = ((packet[ihl] & 0xFF) << 8) | (packet[ihl + 1] & 0xFF);
+        int dstPort = ((packet[ihl + 2] & 0xFF) << 8) | (packet[ihl + 3] & 0xFF);
+        if (dstPort != 53) return null;
+
+        int udpLength = ((packet[ihl + 4] & 0xFF) << 8) | (packet[ihl + 5] & 0xFF);
+        int dnsLength = udpLength - 8;
+        int dnsStart = ihl + 8;
+        if (dnsLength < 12 || dnsStart + dnsLength > end) return null;
+
+        byte[] dns = Arrays.copyOfRange(packet, dnsStart, dnsStart + dnsLength);
+        DnsQuery query = parseQuery(dns);
+        if (query == null) return null;
+
+        byte[] answer;
+        if (isBlocked(query.name)) {
+            blockedQueries.incrementAndGet();
+            recordBlocked(query.name);
+            answer = errorResponse(dns, query, 3);
+            maybeUpdateNotification();
+        } else {
+            answer = forwardQuery(dns);
+            if (answer == null) answer = errorResponse(dns, query, 2);
+        }
+        if (answer == null) return null;
+        return buildResponsePacket(packet, ihl, srcPort, answer);
+    }
+
+    private boolean isBlocked(String host) {
+        if (isWhitelisted(host)) return false;
+        if (isCustomBlocked(host)) return true;
+        String current = host;
+        while (current != null && !current.isEmpty()) {
+            if (blockedDomains != null && blockedDomains.contains(current)) return true;
+            int dot = current.indexOf('.');
+            if (dot < 0) break;
+            current = current.substring(dot + 1);
+        }
+        return false;
+    }
+
+    private boolean isCustomBlocked(String host) {
+        String current = host;
+        while (current != null && !current.isEmpty()) {
+            if (customBlocks.contains(current)) return true;
+            int dot = current.indexOf('.');
+            if (dot < 0) break;
+            current = current.substring(dot + 1);
+        }
+        return false;
+    }
+
+    private boolean isWhitelisted(String host) {
+        String current = host;
+        while (current != null && !current.isEmpty()) {
+            if (whitelist.contains(current)) return true;
+            int dot = current.indexOf('.');
+            if (dot < 0) break;
+            current = current.substring(dot + 1);
+        }
+        return false;
+    }
+
+    private void loadWhitelist() {
+        Set<String> stored = prefs == null
+                ? Collections.emptySet()
+                : prefs.getStringSet(KEY_WHITELIST, Collections.emptySet());
+        HashSet<String> copy = new HashSet<>();
+        for (String value : stored) {
+            String domain = normalizeDomain(value);
+            if (domain != null) copy.add(domain);
+        }
+        whitelist = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Exceções carregadas: " + whitelist.size());
+    }
+
+    public static void setWhitelist(Collection<String> domains) {
+        HashSet<String> copy = new HashSet<>();
+        if (domains != null) {
+            for (String value : domains) {
+                String domain = normalizeDomain(value);
+                if (domain != null) copy.add(domain);
+            }
+        }
+        whitelist = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Exceções atualizadas: " + whitelist.size());
+    }
+
+    private void loadCustomBlocks() {
+        Set<String> stored = prefs == null
+                ? Collections.emptySet()
+                : prefs.getStringSet(KEY_CUSTOM_BLOCKS, Collections.emptySet());
+        HashSet<String> copy = new HashSet<>();
+        for (String value : stored) {
+            String domain = normalizeDomain(value);
+            if (domain != null) copy.add(domain);
+        }
+        customBlocks = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Bloqueios personalizados carregados: " + customBlocks.size());
+    }
+
+    public static void setCustomBlocks(Collection<String> domains) {
+        HashSet<String> copy = new HashSet<>();
+        if (domains != null) {
+            for (String value : domains) {
+                String domain = normalizeDomain(value);
+                if (domain != null) copy.add(domain);
+            }
+        }
+        customBlocks = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Bloqueios personalizados atualizados: " + customBlocks.size());
+    }
+
+    private void loadSelectedApps() {
+        Set<String> stored = prefs == null
+                ? Collections.emptySet()
+                : prefs.getStringSet(KEY_APPS, Collections.emptySet());
+        HashSet<String> copy = new HashSet<>();
+        for (String value : stored) {
+            String packageName = normalizePackage(value);
+            if (packageName != null) copy.add(packageName);
+        }
+        selectedApps = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Apps na VPN carregados: " + (copy.isEmpty() ? "todos" : copy.size()));
+    }
+
+    public static void setSelectedApps(Collection<String> packages) {
+        HashSet<String> copy = new HashSet<>();
+        if (packages != null) {
+            for (String value : packages) {
+                String packageName = normalizePackage(value);
+                if (packageName != null) copy.add(packageName);
+            }
+        }
+        selectedApps = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Apps na VPN atualizados: " + (copy.isEmpty() ? "todos" : copy.size()));
+    }
+
+    private static String normalizePackage(String value) {
+        if (value == null) return null;
+        String packageName = value.trim();
+        if (packageName.isEmpty() || packageName.length() > 255) return null;
+        if (!packageName.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) return null;
+        return packageName;
+    }
+
+    private static void recordBlocked(String host) {
+        if (host == null || host.isEmpty()) return;
+        synchronized (historyLock) {
+            Integer previous = blockedHistory.remove(host);
+            blockedHistory.put(host, previous == null ? 1 : previous + 1);
+            while (blockedHistory.size() > MAX_HISTORY) {
+                Iterator<String> iterator = blockedHistory.keySet().iterator();
+                if (!iterator.hasNext()) break;
+                iterator.next();
+                iterator.remove();
+            }
+        }
+    }
+
+    private static String normalizeDomain(String value) {
+        if (value == null) return null;
+        String domain = value.trim().toLowerCase(Locale.US);
+        while (domain.endsWith(".")) domain = domain.substring(0, domain.length() - 1);
+        if (domain.isEmpty() || domain.indexOf('.') < 0) return null;
+        return domain;
+    }
+
+    private DnsQuery parseQuery(byte[] dns) {
+        if (dns.length < 12) return null;
+        int flags = ((dns[2] & 0xFF) << 8) | (dns[3] & 0xFF);
+        if ((flags & 0x8000) != 0) return null;
+        int questions = ((dns[4] & 0xFF) << 8) | (dns[5] & 0xFF);
+        if (questions != 1) return null;
+
+        StringBuilder name = new StringBuilder();
+        int position = 12;
+        while (true) {
+            if (position >= dns.length) return null;
+            int labelLength = dns[position++] & 0xFF;
+            if (labelLength == 0) break;
+            if ((labelLength & 0xC0) != 0 || labelLength > 63 || position + labelLength > dns.length) return null;
+            if (name.length() > 0) name.append('.');
+            for (int i = 0; i < labelLength; i++) {
+                char c = (char) (dns[position++] & 0xFF);
+                name.append(Character.toLowerCase(c));
+            }
+        }
+        if (position + 4 > dns.length || name.length() == 0) return null;
+        int qtype = ((dns[position] & 0xFF) << 8) | (dns[position + 1] & 0xFF);
+        position += 4;
+        return new DnsQuery(name.toString(), position, qtype);
+    }
+
+    private byte[] errorResponse(byte[] query, DnsQuery parsed, int rcode) {
+        int questionLength = parsed.questionEnd - 12;
+        if (questionLength < 5 || 12 + questionLength > query.length) return null;
+        byte[] response = new byte[12 + questionLength];
+        response[0] = query[0];
+        response[1] = query[1];
+        response[2] = (byte) (0x80 | (query[2] & 0x01));
+        response[3] = (byte) (0x80 | (rcode & 0x0F));
+        response[4] = 0;
+        response[5] = 1;
+        response[6] = 0;
+        response[7] = 0;
+        response[8] = 0;
+        response[9] = 0;
+        response[10] = 0;
+        response[11] = 0;
+        System.arraycopy(query, 12, response, 12, questionLength);
+        return response;
+    }
+
+    private byte[] forwardQuery(byte[] query) {
+        if (upstreamDns == null) return null;
+        DatagramSocket socket = null;
+        try {
+            socket = new DatagramSocket();
+            if (!protect(socket)) {
+                Log.w(TAG, "Não foi possível proteger o socket de DNS; seguindo direto.");
+            }
+            socket.setSoTimeout(3500);
+            DatagramPacket request = new DatagramPacket(query, query.length, upstreamDns, 53);
+            socket.send(request);
+            byte[] buffer = new byte[4096];
+            DatagramPacket response = new DatagramPacket(buffer, buffer.length);
+            socket.receive(response);
+            return Arrays.copyOf(buffer, response.getLength());
+        } catch (Exception e) {
+            Log.w(TAG, "DNS upstream não respondeu: " + e.getMessage());
+            return null;
+        } finally {
+            if (socket != null) socket.close();
+        }
+    }
+
+    private byte[] buildResponsePacket(byte[] request, int ihl, int srcPort, byte[] dnsAnswer) {
+        int udpLength = 8 + dnsAnswer.length;
+        int totalLength = 20 + udpLength;
+        if (totalLength > 65535) return null;
+
+        byte[] packet = new byte[totalLength];
+        packet[0] = 0x45;
+        packet[1] = 0;
+        packet[2] = (byte) (totalLength >> 8);
+        packet[3] = (byte) totalLength;
+        packet[4] = request[4];
+        packet[5] = request[5];
+        packet[6] = 0;
+        packet[7] = 0;
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[10] = 0;
+        packet[11] = 0;
+        System.arraycopy(request, 16, packet, 12, 4);
+        System.arraycopy(request, 12, packet, 16, 4);
+
+        packet[20] = 0;
+        packet[21] = 53;
+        packet[22] = (byte) (srcPort >> 8);
+        packet[23] = (byte) srcPort;
+        packet[24] = (byte) (udpLength >> 8);
+        packet[25] = (byte) udpLength;
+        packet[26] = 0;
+        packet[27] = 0;
+        System.arraycopy(dnsAnswer, 0, packet, 28, dnsAnswer.length);
+
+        int checksum = checksum(packet, 0, 20);
+        packet[10] = (byte) (checksum >> 8);
+        packet[11] = (byte) checksum;
+        return packet;
+    }
+
+    private static int checksum(byte[] data, int offset, int length) {
+        long sum = 0;
+        for (int i = 0; i < length; i += 2) {
+            int word = (data[offset + i] & 0xFF) << 8;
+            if (i + 1 < length) word |= data[offset + i + 1] & 0xFF;
+            sum += word;
+        }
+        while ((sum >> 16) != 0) {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        return (int) (~sum & 0xFFFF);
+    }
+
+    private void maybeUpdateNotification() {
+        updateNotification("Protegido", "VPN local ativa");
+    }
+
+    private void updateNotification(String title, String text) {
+        if (notificationManager != null) {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(title, text));
+        }
+    }
+
+    private Notification buildNotification(String title, String text) {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        PendingIntent open = PendingIntent.getActivity(this, 0, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent stopIntent = new Intent(this, BlockerVpnService.class).setAction(ACTION_STOP);
+        PendingIntent stop = PendingIntent.getService(this, 1, stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        long count = blockedQueries.get();
+        String countText = NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(count);
+        String domainText = NumberFormat.getIntegerInstance(new Locale("pt", "BR"))
+                .format(domainCount) + (domainCount == 1 ? " domínio na lista" : " domínios na lista");
+
+        RemoteViews views = new RemoteViews(getPackageName(), R.layout.notification_snoop);
+        views.setTextViewText(R.id.notif_state, title);
+        views.setTextViewText(R.id.notif_detail, text);
+        views.setTextViewText(R.id.notif_count, countText);
+        views.setTextViewText(R.id.notif_count_label, count == 1 ? "bloqueio" : "bloqueios");
+        views.setTextViewText(R.id.notif_domains, domainText);
+        views.setTextColor(R.id.notif_detail, notificationDetailColor(title));
+        views.setOnClickPendingIntent(R.id.notif_root, open);
+        views.setOnClickPendingIntent(R.id.notif_stop, stop);
+        views.setContentDescription(R.id.notif_stop, "Parar a proteção");
+
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder = new Notification.Builder(this, CHANNEL_ID);
+        } else {
+            builder = new Notification.Builder(this);
+        }
+        return builder
+                .setSmallIcon(R.drawable.ic_stat_shield_check)
+                .setColor(Color.parseColor("#42E59B"))
+                .setContentTitle(title)
+                .setContentText(text)
+                .setCustomContentView(views)
+                .setCustomBigContentView(views)
+                .setContentIntent(open)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .build();
+    }
+
+    private static int notificationDetailColor(String title) {
+        if (title.startsWith("Falha")) return Color.parseColor("#FFB3BE");
+        if (title.startsWith("Iniciando")) return Color.parseColor("#E4C08A");
+        return Color.parseColor("#9FC9AE");
+    }
+
+    private void stopVpn() {
+        stopping = true;
+        running = false;
+        closeTun();
+        if (reader != null) {
+            reader.interrupt();
+            reader = null;
+        }
+        blockedQueries.set(0);
+        if (prefs != null) prefs.edit().putBoolean("running", false).apply();
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void closeTun() {
+        try {
+            if (input != null) input.close();
+        } catch (IOException ignored) {
+        }
+        try {
+            if (output != null) output.close();
+        } catch (IOException ignored) {
+        }
+        try {
+            if (tun != null) tun.close();
+        } catch (IOException ignored) {
+        }
+        input = null;
+        output = null;
+        tun = null;
+    }
+
+    @Override
+    public void onRevoke() {
+        if (prefs != null) {
+            prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
+        }
+        stopVpn();
+        stopSelf();
+        super.onRevoke();
+    }
+
+    @Override
+    public void onDestroy() {
+        stopVpn();
+        super.onDestroy();
+    }
+
+    private static final class DnsQuery {
+        final String name;
+        final int questionEnd;
+        final int type;
+
+        DnsQuery(String name, int questionEnd, int type) {
+            this.name = name;
+            this.questionEnd = questionEnd;
+            this.type = type;
+        }
+    }
+}

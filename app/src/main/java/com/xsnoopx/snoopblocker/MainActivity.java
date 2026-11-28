@@ -1,0 +1,1832 @@
+package com.xsnoopx.snoopblocker;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.net.VpnService;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.net.IDN;
+import java.nio.charset.StandardCharsets;
+import java.text.NumberFormat;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+
+public class MainActivity extends Activity {
+
+    private static final int REQ_VPN = 1001;
+    private static final int REQ_NOTIFICATIONS = 1002;
+    private static final int REQ_EXPORT = 1003;
+    private static final int REQ_IMPORT = 1004;
+    private static final String STATE_OPTIONS_EXPANDED = "options_expanded";
+    private static final String KEY_BATTERY_PROMPTED = "battery_prompt_shown";
+
+    private static final int BG = Color.parseColor("#0E0A15");
+    private static final int CARD = Color.parseColor("#191126");
+    private static final int CARD_2 = Color.parseColor("#140E1F");
+    private static final int BORDER = Color.parseColor("#35264D");
+    private static final int TEXT = Color.parseColor("#F4EEFF");
+    private static final int MUTED = Color.parseColor("#A99ABF");
+    private static final int ACCENT = Color.parseColor("#B57BFF");
+    private static final int GREEN = Color.parseColor("#6EE7A8");
+    private static final int RED = Color.parseColor("#FF7A8A");
+
+    private FrameLayout powerButton;
+    private ImageView powerIcon;
+    private TextView powerLabel;
+    private View powerRing;
+    private TextView statusText;
+    private TextView statusDetail;
+    private TextView blockedValue;
+    private TextView domainedValue;
+    private TextView whitelistTitle;
+    private EditText whitelistInput;
+    private LinearLayout whitelistList;
+    private TextView customTitle;
+    private EditText customInput;
+    private LinearLayout customList;
+    private TextView appsSummary;
+    private TextView historyTitle;
+    private LinearLayout historyList;
+    private String historySignature = "";
+    private View statusDot;
+    private SharedPreferences prefs;
+    private boolean pendingStart;
+    private boolean restartingVpn;
+    private boolean optionsExpanded;
+    private LinearLayout optionsContainer;
+    private TextView optionsToggle;
+    private TextView batteryStatusText;
+    private TextView batteryActionButton;
+    private boolean batteryPromptShowing;
+    private TextView updateStatusText;
+    private TextView updateActionButton;
+    private Switch autoUpdateSwitch;
+    private boolean updateCheckRunning;
+    private boolean updateDialogShowing;
+    private File pendingUpdateFile;
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable refreshTask = new Runnable() {
+        @Override
+        public void run() {
+            refresh();
+            handler.postDelayed(this, 800);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        prefs = getSharedPreferences(BlockerVpnService.PREFS_NAME, MODE_PRIVATE);
+        if (savedInstanceState != null) {
+            optionsExpanded = savedInstanceState.getBoolean(STATE_OPTIONS_EXPANDED, false);
+        }
+        buildUi();
+        boolean askedNotifications = maybeAskNotifications();
+        if (!askedNotifications) {
+            handler.postDelayed(this::maybeShowBatteryPrompt, 650);
+        }
+        handler.post(refreshTask);
+        handler.postDelayed(() -> maybeCheckForUpdates(true), 1800);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refresh();
+        if (pendingUpdateFile != null && UpdateManager.canInstall(this)) {
+            File apk = pendingUpdateFile;
+            pendingUpdateFile = null;
+            installUpdate(apk);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacks(refreshTask);
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        outState.putBoolean(STATE_OPTIONS_EXPANDED, optionsExpanded);
+        super.onSaveInstanceState(outState);
+    }
+
+    private boolean maybeAskNotifications() {
+        if (Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFICATIONS);
+            return true;
+        }
+        return false;
+    }
+
+    private boolean isIgnoringBatteryOptimizations() {
+        PowerManager power = (PowerManager) getSystemService(POWER_SERVICE);
+        return power != null && power.isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    private void maybeShowBatteryPrompt() {
+        if (batteryPromptShowing || isFinishing() || isDestroyed()) return;
+        if (isIgnoringBatteryOptimizations()) return;
+        if (prefs.getBoolean(KEY_BATTERY_PROMPTED, false)) return;
+        prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply();
+        batteryPromptShowing = true;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Bateria e segundo plano")
+                .setMessage("Para o bloqueio continuar em segundo plano e voltar sozinho depois de reiniciar, "
+                        + "o Android precisa deixar o Snoop Blocker fora da otimização de bateria.\n\n"
+                        + "Isso não desliga a bateria do aparelho: só evita que o sistema encerre a VPN. "
+                        + "O sistema vai pedir sua confirmação.\n\n"
+                        + "Você pode mudar isso depois em MOSTRAR + OPÇÕES > Bateria e segundo plano.")
+                .setPositiveButton("PERMITIR", (d, which) -> {
+                    batteryPromptShowing = false;
+                    requestBatteryExemption();
+                })
+                .setNegativeButton("AGORA NÃO", (d, which) -> {
+                    batteryPromptShowing = false;
+                    refreshBatteryCard();
+                })
+                .create();
+        dialog.setOnCancelListener(d -> batteryPromptShowing = false);
+        dialog.show();
+    }
+
+    private void requestBatteryExemption() {
+        if (isIgnoringBatteryOptimizations()) {
+            openBatteryOptimizationSettings();
+            return;
+        }
+        Intent request = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+        request.setData(Uri.parse("package:" + getPackageName()));
+        try {
+            startActivity(request);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            openBatteryOptimizationSettings();
+        }
+    }
+
+    private void openBatteryOptimizationSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this,
+                    "Abra as configurações de bateria do Android e permita o Snoop Blocker.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private int dp(float value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private TextView text(String value, float sp, int color, boolean bold) {
+        TextView view = new TextView(this);
+        view.setText(value);
+        view.setTextSize(sp);
+        view.setTextColor(color);
+        view.setTypeface(Typeface.create("sans-serif", bold ? Typeface.BOLD : Typeface.NORMAL));
+        return view;
+    }
+
+    private LinearLayout card(int color) {
+        LinearLayout view = new LinearLayout(this);
+        view.setOrientation(LinearLayout.VERTICAL);
+        view.setPadding(dp(18), dp(16), dp(18), dp(16));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(20));
+        bg.setStroke(dp(1), BORDER);
+        view.setBackground(bg);
+        return view;
+    }
+
+    private LinearLayout.LayoutParams matchWrap() {
+        return new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private TextView pill(String label, int background, int foreground) {
+        TextView button = text(label, 13, foreground, true);
+        button.setGravity(Gravity.CENTER);
+        button.setMinHeight(dp(44));
+        button.setPadding(dp(12), 0, dp(12), 0);
+        button.setClickable(true);
+        button.setFocusable(true);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(background);
+        bg.setCornerRadius(dp(12));
+        button.setBackground(bg);
+        return button;
+    }
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setBackgroundColor(BG);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(22), dp(18), dp(22), dp(28));
+        scroll.addView(root, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        root.addView(header, matchWrap());
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.snoop_blocker);
+        logo.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams logoParams = new LinearLayout.LayoutParams(dp(86), dp(86));
+        logoParams.setMargins(0, 0, dp(14), 0);
+        header.addView(logo, logoParams);
+
+        LinearLayout titleBox = new LinearLayout(this);
+        titleBox.setOrientation(LinearLayout.VERTICAL);
+        header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView title = text("Snoop Blocker", 25, TEXT, true);
+        titleBox.addView(title);
+        TextView subtitle = text("Bloqueio por VPN local  •  sem root", 12, MUTED, false);
+        subtitle.setPadding(0, dp(4), 0, 0);
+        titleBox.addView(subtitle);
+
+        LinearLayout statusCard = card(CARD);
+        LinearLayout.LayoutParams statusParams = matchWrap();
+        statusParams.setMargins(0, dp(18), 0, 0);
+        root.addView(statusCard, statusParams);
+
+        TextView eyebrow = text("STATUS DA PROTEÇÃO", 10, ACCENT, true);
+        eyebrow.setLetterSpacing(0.14f);
+        eyebrow.setGravity(Gravity.CENTER);
+        statusCard.addView(eyebrow);
+
+        LinearLayout statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER);
+        statusRow.setPadding(0, dp(9), 0, 0);
+        statusCard.addView(statusRow, matchWrap());
+
+        statusDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(Color.parseColor("#4A3A60"));
+        statusDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(10), dp(10));
+        dotParams.setMargins(0, 0, dp(9), 0);
+        statusRow.addView(statusDot, dotParams);
+
+        statusText = text("Desativado", 28, MUTED, true);
+        statusRow.addView(statusText);
+
+        statusDetail = text("Ative o bloqueio para o Android pedir autorização da VPN.", 12, MUTED, false);
+        statusDetail.setPadding(0, dp(7), 0, 0);
+        statusDetail.setGravity(Gravity.CENTER);
+        statusDetail.setLineSpacing(dp(2), 1f);
+        statusCard.addView(statusDetail);
+
+        LinearLayout powerArea = new LinearLayout(this);
+        powerArea.setOrientation(LinearLayout.VERTICAL);
+        powerArea.setGravity(Gravity.CENTER_HORIZONTAL);
+        powerArea.setPadding(0, dp(16), 0, dp(2));
+        statusCard.addView(powerArea, matchWrap());
+
+        FrameLayout powerShell = new FrameLayout(this);
+        int shellSize = dp(150);
+        powerArea.addView(powerShell, new LinearLayout.LayoutParams(shellSize, shellSize));
+
+        powerRing = new View(this);
+        powerRing.setBackground(powerRingBackground(ACCENT, false));
+        powerShell.addView(powerRing, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        powerButton = new FrameLayout(this);
+        FrameLayout.LayoutParams buttonParams = new FrameLayout.LayoutParams(
+                dp(112), dp(112), Gravity.CENTER);
+        powerButton.setClickable(true);
+        powerButton.setFocusable(true);
+        powerButton.setBackground(powerButtonBackground(ACCENT, false));
+        powerButton.setOnClickListener(v -> onPowerPressed());
+        powerShell.addView(powerButton, buttonParams);
+
+        powerIcon = new ImageView(this);
+        powerIcon.setImageResource(R.drawable.ic_power);
+        powerIcon.setColorFilter(ACCENT);
+        FrameLayout.LayoutParams iconParams = new FrameLayout.LayoutParams(
+                dp(42), dp(42), Gravity.CENTER);
+        powerButton.addView(powerIcon, iconParams);
+
+        powerLabel = text("LIGAR PROTEÇÃO", 12, ACCENT, true);
+        powerLabel.setLetterSpacing(0.08f);
+        powerLabel.setGravity(Gravity.CENTER);
+        powerLabel.setPadding(0, dp(11), 0, 0);
+        powerArea.addView(powerLabel);
+
+        TextView powerHint = text("Toque para ativar ou desativar", 10.5f, MUTED, false);
+        powerHint.setGravity(Gravity.CENTER);
+        powerHint.setPadding(0, dp(4), 0, 0);
+        powerArea.addView(powerHint);
+
+        LinearLayout stats = new LinearLayout(this);
+        stats.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams statsParams = matchWrap();
+        statsParams.setMargins(0, dp(12), 0, 0);
+        root.addView(stats, statsParams);
+
+        LinearLayout blockedCard = card(CARD_2);
+        LinearLayout.LayoutParams blockedParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        blockedParams.setMargins(0, 0, dp(6), 0);
+        stats.addView(blockedCard, blockedParams);
+        TextView blockedLabel = text("CONSULTAS BLOQUEADAS", 9, MUTED, true);
+        blockedLabel.setLetterSpacing(0.08f);
+        blockedCard.addView(blockedLabel);
+        blockedValue = text("0", 30, TEXT, true);
+        blockedValue.setPadding(0, dp(5), 0, 0);
+        blockedCard.addView(blockedValue);
+
+        LinearLayout domainsCard = card(CARD_2);
+        LinearLayout.LayoutParams domainsParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        domainsParams.setMargins(dp(6), 0, 0, 0);
+        stats.addView(domainsCard, domainsParams);
+        TextView domainsLabel = text("DOMÍNIOS NA LISTA", 9, MUTED, true);
+        domainsLabel.setLetterSpacing(0.08f);
+        domainsCard.addView(domainsLabel);
+        domainedValue = text(NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(206327), 30, TEXT, true);
+        domainedValue.setPadding(0, dp(5), 0, 0);
+        domainsCard.addView(domainedValue);
+
+        optionsToggle = text(optionsExpanded ? "OCULTAR OPÇÕES" : "MOSTRAR + OPÇÕES", 12, ACCENT, true);
+        optionsToggle.setGravity(Gravity.CENTER);
+        optionsToggle.setMinHeight(dp(46));
+        optionsToggle.setPadding(dp(12), 0, dp(12), 0);
+        optionsToggle.setClickable(true);
+        optionsToggle.setFocusable(true);
+        optionsToggle.setContentDescription("Mostrar ou ocultar as opções avançadas");
+        GradientDrawable optionsBg = new GradientDrawable();
+        optionsBg.setColor(Color.parseColor("#171021"));
+        optionsBg.setCornerRadius(dp(14));
+        optionsBg.setStroke(dp(1), BORDER);
+        optionsToggle.setBackground(optionsBg);
+        LinearLayout.LayoutParams optionsButtonParams = matchWrap();
+        optionsButtonParams.setMargins(0, dp(14), 0, 0);
+        root.addView(optionsToggle, optionsButtonParams);
+        optionsToggle.setOnClickListener(v -> toggleOptions());
+
+        optionsContainer = new LinearLayout(this);
+        optionsContainer.setOrientation(LinearLayout.VERTICAL);
+        root.addView(optionsContainer, matchWrap());
+
+        addWhitelistCard(optionsContainer);
+        addCustomBlockCard(optionsContainer);
+        addAppsCard(optionsContainer);
+        addHistoryCard(optionsContainer);
+        addBatteryCard(optionsContainer);
+        addUpdateCard(optionsContainer);
+        addBackupCard(optionsContainer);
+
+        LinearLayout infoCard = card(CARD_2);
+        LinearLayout.LayoutParams infoParams = matchWrap();
+        infoParams.setMargins(0, dp(16), 0, 0);
+        optionsContainer.addView(infoCard, infoParams);
+
+        TextView infoTitle = text("COMO FUNCIONA", 10, ACCENT, true);
+        infoTitle.setLetterSpacing(0.14f);
+        infoCard.addView(infoTitle);
+        TextView infoBody = text(
+                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.",
+                13, TEXT, false);
+        infoBody.setPadding(0, dp(7), 0, 0);
+        infoBody.setLineSpacing(dp(3), 1f);
+        infoCard.addView(infoBody);
+
+        TextView batteryWarning = text(
+                "NO CELULAR FÍSICO: alguns fabricantes com economia de bateria agressiva podem bloquear a VPN "
+                        + "em segundo plano ou impedir a reativação após reiniciar. Permita o Snoop Blocker nas "
+                        + "opções de bateria e inicialização automática do aparelho. O boot só é tratado depois "
+                        + "que o aparelho é desbloqueado.",
+                12, Color.parseColor("#FFD7B0"), false);
+        batteryWarning.setPadding(dp(12), dp(10), dp(12), dp(10));
+        batteryWarning.setLineSpacing(dp(2), 1f);
+        GradientDrawable warningBg = new GradientDrawable();
+        warningBg.setColor(Color.parseColor("#2A1A24"));
+        warningBg.setCornerRadius(dp(14));
+        warningBg.setStroke(dp(1), Color.parseColor("#6B3A42"));
+        batteryWarning.setBackground(warningBg);
+        LinearLayout.LayoutParams warningParams = matchWrap();
+        warningParams.setMargins(0, dp(12), 0, 0);
+        infoCard.addView(batteryWarning, warningParams);
+
+        TextView limitTitle = text("LIMITAÇÕES DESTA VERSÃO", 10, ACCENT, true);
+        limitTitle.setLetterSpacing(0.14f);
+        limitTitle.setPadding(0, dp(16), 0, 0);
+        infoCard.addView(limitTitle);
+        TextView limitBody = text(
+                "Bloqueio por domínio. Não remove anúncios internos do YouTube, nem anúncios servidos pelo mesmo domínio do site. Apps com DNS próprio (DoH) podem escapar. O Android mantém o ícone de VPN visível.",
+                13, MUTED, false);
+        limitBody.setPadding(0, dp(7), 0, 0);
+        limitBody.setLineSpacing(dp(3), 1f);
+        infoCard.addView(limitBody);
+
+        TextView footer = text("VERSÃO " + BuildConfig.VERSION_NAME + "  •  ATUALIZAÇÃO AUTOMÁTICA", 9, ACCENT, true);
+        footer.setLetterSpacing(0.08f);
+        footer.setGravity(Gravity.CENTER);
+        footer.setPadding(0, dp(22), 0, 0);
+        optionsContainer.addView(footer);
+
+        setContentView(scroll);
+        applyOptionsState();
+    }
+
+    private void toggleOptions() {
+        optionsExpanded = !optionsExpanded;
+        applyOptionsState();
+    }
+
+    private void applyOptionsState() {
+        if (optionsContainer == null || optionsToggle == null) return;
+        optionsContainer.setVisibility(optionsExpanded ? View.VISIBLE : View.GONE);
+        optionsToggle.setText(optionsExpanded ? "OCULTAR OPÇÕES" : "MOSTRAR + OPÇÕES");
+    }
+
+    private void addWhitelistCard(LinearLayout root) {
+        LinearLayout exceptionsCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(exceptionsCard, cardParams);
+
+        whitelistTitle = text("EXCEÇÕES", 10, ACCENT, true);
+        whitelistTitle.setLetterSpacing(0.14f);
+        exceptionsCard.addView(whitelistTitle);
+
+        TextView description = text(
+                "Libere um domínio bloqueado. A exceção vale para ele e para subdomínios.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        exceptionsCard.addView(description);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(0, dp(12), 0, 0);
+        exceptionsCard.addView(inputRow, matchWrap());
+
+        whitelistInput = new EditText(this);
+        whitelistInput.setHint("exemplo.com");
+        whitelistInput.setHintTextColor(Color.parseColor("#6D5A83"));
+        whitelistInput.setTextColor(TEXT);
+        whitelistInput.setTextSize(14);
+        whitelistInput.setSingleLine(true);
+        whitelistInput.setGravity(Gravity.CENTER_VERTICAL);
+        whitelistInput.setMinHeight(dp(46));
+        whitelistInput.setPadding(dp(12), 0, dp(12), 0);
+        whitelistInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        whitelistInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        whitelistInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                whitelistInput.setError(null);
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        GradientDrawable inputBackground = new GradientDrawable();
+        inputBackground.setColor(Color.parseColor("#100B1A"));
+        inputBackground.setCornerRadius(dp(12));
+        inputBackground.setStroke(dp(1), BORDER);
+        whitelistInput.setBackground(inputBackground);
+        inputRow.addView(whitelistInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView addButton = text("Liberar", 13, Color.parseColor("#160B24"), true);
+        addButton.setGravity(Gravity.CENTER);
+        addButton.setMinHeight(dp(46));
+        addButton.setMinWidth(dp(76));
+        addButton.setPadding(dp(12), 0, dp(12), 0);
+        addButton.setClickable(true);
+        addButton.setFocusable(true);
+        addButton.setContentDescription("Liberar domínio");
+        GradientDrawable buttonBackground = new GradientDrawable();
+        buttonBackground.setColor(ACCENT);
+        buttonBackground.setCornerRadius(dp(12));
+        addButton.setBackground(buttonBackground);
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        addParams.setMargins(dp(8), 0, 0, 0);
+        inputRow.addView(addButton, addParams);
+        addButton.setOnClickListener(v -> addWhitelist());
+        whitelistInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                addWhitelist();
+                return true;
+            }
+            return false;
+        });
+
+        whitelistList = new LinearLayout(this);
+        whitelistList.setOrientation(LinearLayout.VERTICAL);
+        whitelistList.setPadding(0, dp(6), 0, 0);
+        exceptionsCard.addView(whitelistList, matchWrap());
+        renderWhitelist();
+    }
+
+    private void addCustomBlockCard(LinearLayout root) {
+        LinearLayout customCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(customCard, cardParams);
+
+        customTitle = text("BLOQUEIOS PERSONALIZADOS", 10, ACCENT, true);
+        customTitle.setLetterSpacing(0.14f);
+        customCard.addView(customTitle);
+
+        TextView description = text(
+                "Bloqueie um domínio extra, além da lista principal. Vale para ele e para subdomínios.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        customCard.addView(description);
+
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        inputRow.setPadding(0, dp(12), 0, 0);
+        customCard.addView(inputRow, matchWrap());
+
+        customInput = new EditText(this);
+        customInput.setHint("exemplo.com");
+        customInput.setHintTextColor(Color.parseColor("#6D5A83"));
+        customInput.setTextColor(TEXT);
+        customInput.setTextSize(14);
+        customInput.setSingleLine(true);
+        customInput.setGravity(Gravity.CENTER_VERTICAL);
+        customInput.setMinHeight(dp(46));
+        customInput.setPadding(dp(12), 0, dp(12), 0);
+        customInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        customInput.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        customInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                customInput.setError(null);
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
+        });
+        GradientDrawable inputBackground = new GradientDrawable();
+        inputBackground.setColor(Color.parseColor("#100B1A"));
+        inputBackground.setCornerRadius(dp(12));
+        inputBackground.setStroke(dp(1), BORDER);
+        customInput.setBackground(inputBackground);
+        inputRow.addView(customInput, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView addButton = text("Bloquear", 13, Color.parseColor("#160B24"), true);
+        addButton.setGravity(Gravity.CENTER);
+        addButton.setMinHeight(dp(46));
+        addButton.setMinWidth(dp(76));
+        addButton.setPadding(dp(12), 0, dp(12), 0);
+        addButton.setClickable(true);
+        addButton.setFocusable(true);
+        addButton.setContentDescription("Bloquear domínio personalizado");
+        GradientDrawable buttonBackground = new GradientDrawable();
+        buttonBackground.setColor(RED);
+        buttonBackground.setCornerRadius(dp(12));
+        addButton.setBackground(buttonBackground);
+        LinearLayout.LayoutParams addParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        addParams.setMargins(dp(8), 0, 0, 0);
+        inputRow.addView(addButton, addParams);
+        addButton.setOnClickListener(v -> addCustomBlock());
+        customInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                addCustomBlock();
+                return true;
+            }
+            return false;
+        });
+
+        customList = new LinearLayout(this);
+        customList.setOrientation(LinearLayout.VERTICAL);
+        customList.setPadding(0, dp(6), 0, 0);
+        customCard.addView(customList, matchWrap());
+        renderCustomBlocks();
+    }
+
+    private void addAppsCard(LinearLayout root) {
+        LinearLayout appsCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(appsCard, cardParams);
+
+        TextView title = text("APPS NA VPN", 10, ACCENT, true);
+        title.setLetterSpacing(0.14f);
+        appsCard.addView(title);
+
+        TextView description = text(
+                "Escolha quais apps passam pelo bloqueio. Sem seleção, todos os apps são filtrados.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        appsCard.addView(description);
+
+        appsSummary = text("", 12, TEXT, false);
+        appsSummary.setPadding(0, dp(8), 0, 0);
+        appsCard.addView(appsSummary);
+
+        TextView choose = pill("Escolher apps", ACCENT, Color.parseColor("#160B24"));
+        choose.setContentDescription("Escolher apps que passam pela VPN");
+        choose.setOnClickListener(v -> showAppPicker());
+        LinearLayout.LayoutParams chooseParams = matchWrap();
+        chooseParams.setMargins(0, dp(10), 0, 0);
+        appsCard.addView(choose, chooseParams);
+        renderAppsSummary();
+    }
+
+    private Set<String> loadSelectedApps() {
+        Set<String> stored = prefs.getStringSet(BlockerVpnService.KEY_APPS, Collections.emptySet());
+        if (stored == null) stored = Collections.emptySet();
+        Set<String> result = new TreeSet<>();
+        for (String value : stored) {
+            String packageName = validPackage(value);
+            if (packageName != null) result.add(packageName);
+        }
+        return result;
+    }
+
+    private String validPackage(String value) {
+        if (value == null) return null;
+        String packageName = value.trim();
+        if (packageName.isEmpty() || packageName.length() > 255) return null;
+        if (!packageName.matches("[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+")) return null;
+        return packageName;
+    }
+
+    private void renderAppsSummary() {
+        if (appsSummary == null) return;
+        int count = loadSelectedApps().size();
+        appsSummary.setText(count == 0
+                ? "Todos os apps passam pela VPN."
+                : count + (count == 1 ? " app selecionado." : " apps selecionados."));
+    }
+
+    private void showAppPicker() {
+        PackageManager pm = getPackageManager();
+        Intent launcherIntent = new Intent(Intent.ACTION_MAIN);
+        launcherIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> resolved = pm.queryIntentActivities(launcherIntent, 0);
+
+        Map<String, ResolveInfo> unique = new LinkedHashMap<>();
+        for (ResolveInfo info : resolved) {
+            if (info.activityInfo == null) continue;
+            String packageName = info.activityInfo.packageName;
+            if (!getPackageName().equals(packageName) && !unique.containsKey(packageName)) {
+                unique.put(packageName, info);
+            }
+        }
+        List<ResolveInfo> apps = new ArrayList<>(unique.values());
+        Collections.sort(apps, (left, right) -> {
+            String a = String.valueOf(left.loadLabel(pm));
+            String b = String.valueOf(right.loadLabel(pm));
+            int byName = String.CASE_INSENSITIVE_ORDER.compare(a, b);
+            return byName != 0 ? byName : left.activityInfo.packageName.compareTo(right.activityInfo.packageName);
+        });
+        if (apps.isEmpty()) {
+            Toast.makeText(this, "Nenhum app com tela inicial encontrado.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        Set<String> selected = loadSelectedApps();
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(18), dp(8), dp(18), dp(8));
+
+        TextView hint = text(
+                "Nenhum app marcado = todos os apps. Marque os apps que devem passar pela VPN.",
+                12, MUTED, false);
+        hint.setLineSpacing(dp(2), 1f);
+        hint.setPadding(0, 0, 0, dp(8));
+        content.addView(hint, matchWrap());
+
+        Map<String, CheckBox> boxes = new LinkedHashMap<>();
+        for (ResolveInfo info : apps) {
+            String packageName = info.activityInfo.packageName;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(5), 0, dp(5));
+
+            ImageView icon = new ImageView(this);
+            icon.setImageDrawable(info.loadIcon(pm));
+            LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(34), dp(34));
+            iconParams.setMargins(0, 0, dp(10), 0);
+            row.addView(icon, iconParams);
+
+            CheckBox box = new CheckBox(this);
+            box.setText(String.valueOf(info.loadLabel(pm)));
+            box.setTextColor(TEXT);
+            box.setTextSize(14);
+            box.setChecked(selected.contains(packageName));
+            box.setTag(packageName);
+            row.addView(box, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            row.setOnClickListener(v -> box.toggle());
+            boxes.put(packageName, box);
+            content.addView(row, matchWrap());
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Apps na VPN")
+                .setView(scroll)
+                .setPositiveButton("Salvar", null)
+                .setNegativeButton("Cancelar", null)
+                .create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    Set<String> chosen = new TreeSet<>();
+                    for (Map.Entry<String, CheckBox> entry : boxes.entrySet()) {
+                        if (entry.getValue().isChecked()) chosen.add(entry.getKey());
+                    }
+                    dialog.dismiss();
+                    saveSelectedApps(chosen);
+                }));
+        dialog.show();
+    }
+
+    private void saveSelectedApps(Set<String> packages) {
+        Set<String> previous = loadSelectedApps();
+        Set<String> copy = new TreeSet<>();
+        for (String value : packages) {
+            String packageName = validPackage(value);
+            if (packageName != null) copy.add(packageName);
+        }
+        prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(copy)).apply();
+        BlockerVpnService.setSelectedApps(copy);
+        renderAppsSummary();
+        Toast.makeText(this, copy.isEmpty()
+                ? "Todos os apps passam pela VPN."
+                : copy.size() + (copy.size() == 1 ? " app na VPN." : " apps na VPN."),
+                Toast.LENGTH_SHORT).show();
+        if (!copy.equals(previous) && BlockerVpnService.isRunning()) {
+            restartVpnForApps();
+        }
+    }
+
+    private void restartVpnForApps() {
+        restartingVpn = true;
+        pendingStart = true;
+        if (statusText != null) {
+            statusText.setText("Reiniciando...");
+            statusText.setTextColor(ACCENT);
+            setStatusDot(ACCENT);
+            statusDetail.setText("Aplicando a seleção de apps na VPN.");
+        }
+        Intent intent = new Intent(this, BlockerVpnService.class);
+        intent.setAction(BlockerVpnService.ACTION_STOP);
+        intent.putExtra(BlockerVpnService.EXTRA_KEEP_AUTO_START, true);
+        startService(intent);
+        handler.removeCallbacks(restartVpnTask);
+        handler.postDelayed(restartVpnTask, 900);
+        Toast.makeText(this, "Reiniciando a VPN para aplicar os apps.", Toast.LENGTH_SHORT).show();
+    }
+
+    private final Runnable restartVpnTask = () -> {
+        if (isFinishing() || isDestroyed() || !restartingVpn) return;
+        restartingVpn = false;
+        startVpn();
+    };
+
+    private Set<String> loadCustomBlocks() {
+        Set<String> stored = prefs.getStringSet(BlockerVpnService.KEY_CUSTOM_BLOCKS, Collections.emptySet());
+        if (stored == null) stored = Collections.emptySet();
+        return new TreeSet<>(stored);
+    }
+
+    private void addCustomBlock() {
+        String domain = normalizeDomain(customInput.getText().toString());
+        if (domain == null) {
+            customInput.setError("Domínio inválido. Use algo como exemplo.com.");
+            return;
+        }
+        if (isCoveredBy(loadWhitelist(), domain)) {
+            customInput.setError("Esse domínio está nas exceções. Remova a exceção primeiro.");
+            return;
+        }
+        Set<String> domains = loadCustomBlocks();
+        if (!domains.add(domain)) {
+            Toast.makeText(this, "Esse domínio já está bloqueado manualmente.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveCustomBlocks(domains);
+        customInput.setText("");
+        customInput.setError(null);
+        customInput.clearFocus();
+        hideKeyboard();
+        Toast.makeText(this, "Bloqueio adicionado: " + domain, Toast.LENGTH_SHORT).show();
+    }
+
+    private void removeCustomBlock(String domain) {
+        Set<String> domains = loadCustomBlocks();
+        if (domains.remove(domain)) {
+            saveCustomBlocks(domains);
+            Toast.makeText(this, "Bloqueio removido: " + domain, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveCustomBlocks(Set<String> domains) {
+        Set<String> copy = new TreeSet<>(domains);
+        prefs.edit().putStringSet(BlockerVpnService.KEY_CUSTOM_BLOCKS, new HashSet<>(copy)).apply();
+        BlockerVpnService.setCustomBlocks(copy);
+        renderCustomBlocks();
+    }
+
+    private void renderCustomBlocks() {
+        if (customList == null) return;
+        if (customInput != null) customInput.setError(null);
+        Set<String> domains = loadCustomBlocks();
+        customTitle.setText(domains.isEmpty()
+                ? "BLOQUEIOS PERSONALIZADOS"
+                : "BLOQUEIOS PERSONALIZADOS (" + domains.size() + ")");
+        customList.removeAllViews();
+        if (domains.isEmpty()) {
+            TextView empty = text(
+                    "Nenhum bloqueio personalizado. A lista principal continua ativa.",
+                    12, MUTED, false);
+            empty.setPadding(0, dp(8), 0, 0);
+            customList.addView(empty);
+            return;
+        }
+        for (String domain : domains) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(3), 0, dp(3));
+
+            TextView name = text(domain, 14, TEXT, false);
+            name.setPadding(0, dp(5), dp(8), dp(5));
+            row.addView(name, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView remove = text("Remover", 12, ACCENT, true);
+            remove.setPaintFlags(remove.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+            remove.setPadding(dp(8), dp(7), 0, dp(7));
+            remove.setOnClickListener(v -> removeCustomBlock(domain));
+            row.addView(remove);
+
+            customList.addView(row, matchWrap());
+        }
+    }
+
+    private boolean isCoveredBy(Set<String> domains, String host) {
+        String current = host;
+        while (current != null && !current.isEmpty()) {
+            if (domains.contains(current)) return true;
+            int dot = current.indexOf('.');
+            if (dot < 0) break;
+            current = current.substring(dot + 1);
+        }
+        return false;
+    }
+
+    private void addHistoryCard(LinearLayout root) {
+        LinearLayout historyCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(historyCard, cardParams);
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        historyCard.addView(header, matchWrap());
+
+        historyTitle = text("HISTÓRICO RECENTE", 10, ACCENT, true);
+        historyTitle.setLetterSpacing(0.14f);
+        header.addView(historyTitle, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView clear = text("Limpar", 12, ACCENT, true);
+        clear.setPaintFlags(clear.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+        clear.setPadding(dp(12), dp(2), 0, dp(2));
+        clear.setOnClickListener(v -> {
+            BlockerVpnService.clearBlockedHistory();
+            historySignature = "";
+            renderHistory();
+            Toast.makeText(this, "Histórico limpo.", Toast.LENGTH_SHORT).show();
+        });
+        header.addView(clear);
+
+        TextView description = text(
+                "Últimos domínios bloqueados nesta sessão. Fica só na memória do aparelho.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        historyCard.addView(description);
+
+        historyList = new LinearLayout(this);
+        historyList.setOrientation(LinearLayout.VERTICAL);
+        historyList.setPadding(0, dp(6), 0, 0);
+        historyCard.addView(historyList, matchWrap());
+        renderHistory();
+    }
+
+    private void renderHistory() {
+        if (historyList == null) return;
+        Map<String, Integer> history = BlockerVpnService.blockedHistorySnapshot();
+        String signature = history.toString();
+        if (signature.equals(historySignature)) return;
+        historySignature = signature;
+
+        historyTitle.setText(history.isEmpty()
+                ? "HISTÓRICO RECENTE"
+                : "HISTÓRICO RECENTE (" + history.size() + ")");
+        historyList.removeAllViews();
+
+        if (history.isEmpty()) {
+            TextView empty = text("Nenhum domínio bloqueado ainda.", 12, MUTED, false);
+            empty.setPadding(0, dp(8), 0, 0);
+            historyList.addView(empty);
+            return;
+        }
+
+        List<Map.Entry<String, Integer>> entries = new ArrayList<>(history.entrySet());
+        Collections.reverse(entries);
+        int shown = Math.min(8, entries.size());
+        for (int i = 0; i < shown; i++) {
+            Map.Entry<String, Integer> entry = entries.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(4), 0, dp(4));
+
+            TextView name = text(entry.getKey(), 13, TEXT, false);
+            name.setPadding(0, dp(3), dp(8), dp(3));
+            row.addView(name, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView count = text(entry.getValue() + "x", 12, MUTED, true);
+            count.setPadding(dp(8), dp(3), 0, dp(3));
+            row.addView(count);
+            historyList.addView(row, matchWrap());
+        }
+        if (entries.size() > shown) {
+            TextView more = text("+" + (entries.size() - shown) + " domínios anteriores", 11, MUTED, false);
+            more.setPadding(0, dp(6), 0, 0);
+            historyList.addView(more);
+        }
+    }
+
+    private Set<String> loadWhitelist() {
+        Set<String> stored = prefs.getStringSet(BlockerVpnService.KEY_WHITELIST, Collections.emptySet());
+        if (stored == null) stored = Collections.emptySet();
+        return new TreeSet<>(stored);
+    }
+
+    private void addWhitelist() {
+        String domain = normalizeDomain(whitelistInput.getText().toString());
+        if (domain == null) {
+            whitelistInput.setError("Domínio inválido. Use algo como exemplo.com.");
+            return;
+        }
+        if (isCoveredBy(loadCustomBlocks(), domain)) {
+            whitelistInput.setError("Esse domínio está bloqueado manualmente. Remova o bloqueio primeiro.");
+            return;
+        }
+        Set<String> domains = loadWhitelist();
+        if (!domains.add(domain)) {
+            Toast.makeText(this, "Esse domínio já está liberado.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveWhitelist(domains);
+        whitelistInput.setText("");
+        whitelistInput.setError(null);
+        whitelistInput.clearFocus();
+        hideKeyboard();
+        Toast.makeText(this, "Exceção adicionada: " + domain, Toast.LENGTH_SHORT).show();
+    }
+
+    private void removeWhitelist(String domain) {
+        Set<String> domains = loadWhitelist();
+        if (domains.remove(domain)) {
+            saveWhitelist(domains);
+            Toast.makeText(this, "Exceção removida: " + domain, Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveWhitelist(Set<String> domains) {
+        Set<String> copy = new TreeSet<>(domains);
+        prefs.edit().putStringSet(BlockerVpnService.KEY_WHITELIST, new HashSet<>(copy)).apply();
+        BlockerVpnService.setWhitelist(copy);
+        renderWhitelist();
+    }
+
+    private void renderWhitelist() {
+        if (whitelistList == null) return;
+        if (whitelistInput != null) whitelistInput.setError(null);
+        Set<String> domains = loadWhitelist();
+        whitelistTitle.setText(domains.isEmpty() ? "EXCEÇÕES" : "EXCEÇÕES (" + domains.size() + ")");
+        whitelistList.removeAllViews();
+        if (domains.isEmpty()) {
+            TextView empty = text(
+                    "Nenhuma exceção. Domínios bloqueados continuam bloqueados.",
+                    12, MUTED, false);
+            empty.setPadding(0, dp(8), 0, 0);
+            whitelistList.addView(empty);
+            return;
+        }
+        for (String domain : domains) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(0, dp(3), 0, dp(3));
+
+            TextView name = text(domain, 14, TEXT, false);
+            name.setPadding(0, dp(5), dp(8), dp(5));
+            row.addView(name, new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView remove = text("Remover", 12, ACCENT, true);
+            remove.setPaintFlags(remove.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+            remove.setPadding(dp(8), dp(7), 0, dp(7));
+            remove.setOnClickListener(v -> removeWhitelist(domain));
+            row.addView(remove);
+
+            whitelistList.addView(row, matchWrap());
+        }
+    }
+
+    private void addBatteryCard(LinearLayout root) {
+        LinearLayout batteryCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(batteryCard, cardParams);
+
+        TextView title = text("BATERIA E SEGUNDO PLANO", 10, ACCENT, true);
+        title.setLetterSpacing(0.14f);
+        batteryCard.addView(title);
+
+        TextView description = text(
+                "Sem essa liberação, o Android pode encerrar a VPN em segundo plano e impedir que ela volte "
+                        + "sozinha depois de reiniciar.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        batteryCard.addView(description);
+
+        batteryStatusText = text("", 12, MUTED, true);
+        batteryStatusText.setPadding(0, dp(10), 0, 0);
+        batteryCard.addView(batteryStatusText);
+
+        batteryActionButton = pill("PERMITIR", ACCENT, Color.parseColor("#160B24"));
+        batteryActionButton.setContentDescription("Permitir que o Snoop Blocker ignore a otimização de bateria");
+        batteryActionButton.setOnClickListener(v -> {
+            if (isIgnoringBatteryOptimizations()) {
+                openBatteryOptimizationSettings();
+            } else {
+                requestBatteryExemption();
+            }
+        });
+        LinearLayout.LayoutParams actionParams = matchWrap();
+        actionParams.setMargins(0, dp(12), 0, 0);
+        batteryCard.addView(batteryActionButton, actionParams);
+
+        TextView hint = text("O Android pode pedir uma confirmação. Você pode reverter depois nas configurações do aparelho.",
+                11, MUTED, false);
+        hint.setPadding(0, dp(8), 0, 0);
+        batteryCard.addView(hint);
+
+        refreshBatteryCard();
+    }
+
+    private void refreshBatteryCard() {
+        if (batteryStatusText == null || batteryActionButton == null) return;
+        boolean ignoring = isIgnoringBatteryOptimizations();
+        String status = ignoring
+                ? "Sem restrição de bateria: a VPN pode continuar em segundo plano."
+                : "Otimização de bateria ativa: a VPN pode ser encerrada em segundo plano.";
+        if (!status.contentEquals(batteryStatusText.getText())) {
+            batteryStatusText.setText(status);
+            batteryStatusText.setTextColor(ignoring ? GREEN : RED);
+        }
+        String action = ignoring ? "ABRIR AJUSTES" : "PERMITIR";
+        if (!action.contentEquals(batteryActionButton.getText())) {
+            batteryActionButton.setText(action);
+        }
+        batteryActionButton.setContentDescription(ignoring
+                ? "Abrir ajustes de otimização de bateria"
+                : "Permitir que o Snoop Blocker ignore a otimização de bateria");
+    }
+
+    private void addUpdateCard(LinearLayout root) {
+        LinearLayout updateCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(updateCard, cardParams);
+
+        TextView title = text("ATUALIZAÇÕES", 10, ACCENT, true);
+        title.setLetterSpacing(0.14f);
+        updateCard.addView(title);
+
+        TextView description = text(
+                "O Snoop Blocker verifica se existe uma versão nova ao abrir o app. "
+                        + "O Android sempre pede confirmação antes de instalar.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        updateCard.addView(description);
+
+        autoUpdateSwitch = new Switch(this);
+        autoUpdateSwitch.setText("Atualização automática");
+        autoUpdateSwitch.setTextColor(TEXT);
+        autoUpdateSwitch.setTextSize(14);
+        autoUpdateSwitch.setPadding(0, dp(12), 0, 0);
+        ColorStateList thumb = new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {-android.R.attr.state_checked}},
+                new int[]{ACCENT, Color.parseColor("#6D5A83")});
+        ColorStateList track = new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {-android.R.attr.state_checked}},
+                new int[]{Color.parseColor("#5B3C86"), Color.parseColor("#2B2038")});
+        autoUpdateSwitch.setThumbTintList(thumb);
+        autoUpdateSwitch.setTrackTintList(track);
+        autoUpdateSwitch.setChecked(prefs.getBoolean(UpdateManager.KEY_AUTO_UPDATE, true));
+        updateCard.addView(autoUpdateSwitch);
+        autoUpdateSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
+            prefs.edit().putBoolean(UpdateManager.KEY_AUTO_UPDATE, checked).apply();
+            if (checked) {
+                setUpdateStatus("Atualização automática ativada.", MUTED);
+                maybeCheckForUpdates(false);
+            } else {
+                setUpdateStatus("Atualização automática desligada.", MUTED);
+            }
+        });
+
+        updateStatusText = text("Versão " + BuildConfig.VERSION_NAME + " instalada.", 11, MUTED, false);
+        updateStatusText.setPadding(0, dp(8), 0, 0);
+        updateStatusText.setLineSpacing(dp(2), 1f);
+        updateCard.addView(updateStatusText);
+
+        updateActionButton = pill("VERIFICAR AGORA", ACCENT, Color.parseColor("#160B24"));
+        updateActionButton.setContentDescription("Verificar se há uma atualização do Snoop Blocker");
+        updateActionButton.setOnClickListener(v -> maybeCheckForUpdates(false));
+        LinearLayout.LayoutParams actionParams = matchWrap();
+        actionParams.setMargins(0, dp(12), 0, 0);
+        updateCard.addView(updateActionButton, actionParams);
+
+        TextView hint = text(
+                "A atualização é baixada do site oficial e conferida por SHA-256 antes de ser instalada. "
+                        + "Não é possível instalar sem a confirmação do Android.",
+                10.5f, MUTED, false);
+        hint.setPadding(0, dp(8), 0, 0);
+        hint.setLineSpacing(dp(2), 1f);
+        updateCard.addView(hint);
+    }
+
+    private void maybeCheckForUpdates(boolean automatic) {
+        if (updateCheckRunning || isFinishing() || isDestroyed()) return;
+        if (automatic) {
+            if (!prefs.getBoolean(UpdateManager.KEY_AUTO_UPDATE, true)) return;
+            long last = prefs.getLong(UpdateManager.KEY_LAST_CHECK, 0L);
+            if (System.currentTimeMillis() - last < UpdateManager.CHECK_INTERVAL_MS) return;
+        }
+        updateCheckRunning = true;
+        setUpdateStatus("Verificando atualizações...", ACCENT);
+        if (updateActionButton != null) {
+            updateActionButton.setEnabled(false);
+            updateActionButton.setAlpha(0.55f);
+        }
+        new Thread(() -> {
+            try {
+                UpdateManager.UpdateInfo info = UpdateManager.fetch(this);
+                prefs.edit().putLong(UpdateManager.KEY_LAST_CHECK, System.currentTimeMillis()).apply();
+                runOnUiThread(() -> finishUpdateCheck(info, null));
+            } catch (Exception e) {
+                runOnUiThread(() -> finishUpdateCheck(null, e));
+            }
+        }, "snoop-update-check").start();
+    }
+
+    private void finishUpdateCheck(UpdateManager.UpdateInfo info, Exception error) {
+        updateCheckRunning = false;
+        if (updateActionButton != null) {
+            updateActionButton.setEnabled(true);
+            updateActionButton.setAlpha(1f);
+        }
+        if (isFinishing() || isDestroyed()) return;
+        if (error != null) {
+            setUpdateStatus("Não foi possível verificar agora. Tente novamente.", RED);
+            return;
+        }
+        if (info == null) return;
+        if (info.versionCode > BuildConfig.VERSION_CODE) {
+            setUpdateStatus("Versão " + info.versionName + " disponível.", GREEN);
+            showUpdateDialog(info);
+        } else {
+            setUpdateStatus("Você está na versão mais recente (" + BuildConfig.VERSION_NAME + ").", GREEN);
+        }
+    }
+
+    private void setUpdateStatus(String message, int color) {
+        if (updateStatusText == null) return;
+        updateStatusText.setText(message);
+        updateStatusText.setTextColor(color);
+    }
+
+    private void showUpdateDialog(UpdateManager.UpdateInfo info) {
+        if (updateDialogShowing || isFinishing() || isDestroyed()) return;
+        updateDialogShowing = true;
+        String notes = info.notes == null ? "" : info.notes.trim();
+        String message = "A versão " + info.versionName + " está disponível."
+                + (notes.isEmpty() ? "" : "\n\n" + notes)
+                + "\n\nTamanho: " + UpdateManager.formatBytes(info.size)
+                + "\nO download será conferido por SHA-256 antes da instalação."
+                + "\n\nO Android vai pedir sua confirmação para instalar o APK.";
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Atualização disponível")
+                .setMessage(message)
+                .setPositiveButton("BAIXAR E INSTALAR", (d, which) -> {
+                    updateDialogShowing = false;
+                    downloadUpdate(info);
+                })
+                .setNegativeButton("DEPOIS", (d, which) -> updateDialogShowing = false)
+                .create();
+        dialog.setOnCancelListener(d -> updateDialogShowing = false);
+        dialog.show();
+    }
+
+    private void downloadUpdate(UpdateManager.UpdateInfo info) {
+        if (isFinishing() || isDestroyed()) return;
+        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(22), dp(8), dp(22), 0);
+        TextView label = text("Baixando a versão " + info.versionName + "...", 13, TEXT, false);
+        box.addView(label);
+        LinearLayout.LayoutParams barParams = matchWrap();
+        barParams.setMargins(0, dp(12), 0, 0);
+        box.addView(progressBar, barParams);
+
+        AlertDialog progressDialog = new AlertDialog.Builder(this)
+                .setTitle("Atualização")
+                .setView(box)
+                .setCancelable(false)
+                .create();
+        progressDialog.show();
+
+        new Thread(() -> {
+            try {
+                File apk = UpdateManager.download(this, info, (downloaded, total) -> runOnUiThread(() -> {
+                    if (total > 0) {
+                        progressBar.setProgress((int) Math.min(100L, downloaded * 100L / total));
+                    }
+                }));
+                runOnUiThread(() -> {
+                    progressDialog.dismiss();
+                    if (isFinishing() || isDestroyed()) return;
+                    if (UpdateManager.canInstall(this)) {
+                        installUpdate(apk);
+                    } else {
+                        showInstallPermissionDialog(apk);
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    progressDialog.dismiss();
+                    if (isFinishing() || isDestroyed()) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle("Não foi possível atualizar")
+                            .setMessage(e.getMessage() == null
+                                    ? "Falha ao baixar a atualização."
+                                    : e.getMessage())
+                            .setPositiveButton("OK", null)
+                            .show();
+                });
+            }
+        }, "snoop-update-download").start();
+    }
+
+    private void showInstallPermissionDialog(File apk) {
+        pendingUpdateFile = apk;
+        new AlertDialog.Builder(this)
+                .setTitle("Permitir instalação")
+                .setMessage("Para instalar a atualização, permita que o Snoop Blocker instale apps desconhecidos. "
+                        + "O Android vai abrir a tela de permissão; depois volte ao app.")
+                .setPositiveButton("ABRIR AJUSTES", (d, which) -> UpdateManager.openInstallPermissionSettings(this))
+                .setNegativeButton("AGORA NÃO", (d, which) -> pendingUpdateFile = null)
+                .show();
+    }
+
+    private void installUpdate(File apk) {
+        try {
+            UpdateManager.install(this, apk);
+        } catch (Exception e) {
+            pendingUpdateFile = apk;
+            Toast.makeText(this, "Não foi possível abrir o instalador: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void addBackupCard(LinearLayout root) {
+        LinearLayout backupCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(backupCard, cardParams);
+
+        TextView title = text("BACKUP DAS LISTAS", 10, ACCENT, true);
+        title.setLetterSpacing(0.14f);
+        backupCard.addView(title);
+
+        TextView description = text(
+                "Exporte ou importe exceções, bloqueios personalizados e apps selecionados em um arquivo de texto.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        backupCard.addView(description);
+
+        TextView note = text("A importação mescla os itens novos com as listas atuais.", 11, MUTED, false);
+        note.setPadding(0, dp(6), 0, 0);
+        backupCard.addView(note);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(12), 0, 0);
+        backupCard.addView(row, matchWrap());
+
+        TextView export = pill("Exportar", ACCENT, Color.parseColor("#160B24"));
+        export.setContentDescription("Exportar listas do Snoop Blocker");
+        export.setOnClickListener(v -> exportLists());
+        LinearLayout.LayoutParams exportParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        exportParams.setMargins(0, 0, dp(5), 0);
+        row.addView(export, exportParams);
+
+        TextView importButton = pill("Importar", Color.parseColor("#2B2038"), TEXT);
+        importButton.setContentDescription("Importar listas para o Snoop Blocker");
+        importButton.setOnClickListener(v -> importLists());
+        LinearLayout.LayoutParams importParams = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        importParams.setMargins(dp(5), 0, 0, 0);
+        row.addView(importButton, importParams);
+    }
+
+    private void exportLists() {
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        intent.putExtra(Intent.EXTRA_TITLE, "snoop-blocker-listas.txt");
+        try {
+            startActivityForResult(Intent.createChooser(intent, "Salvar backup"), REQ_EXPORT);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "Nenhum app de arquivos disponível para exportar.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void importLists() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/plain");
+        try {
+            startActivityForResult(Intent.createChooser(intent, "Abrir backup"), REQ_IMPORT);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "Nenhum app de arquivos disponível para importar.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private String buildBackupText() {
+        StringBuilder out = new StringBuilder();
+        out.append("# Snoop Blocker backup v1\n");
+        out.append("[exceptions]\n");
+        for (String domain : loadWhitelist()) out.append(domain).append('\n');
+        out.append("[custom_blocks]\n");
+        for (String domain : loadCustomBlocks()) out.append(domain).append('\n');
+        out.append("[apps]\n");
+        for (String packageName : loadSelectedApps()) out.append(packageName).append('\n');
+        return out.toString();
+    }
+
+    private void writeBackup(Uri uri) {
+        try (OutputStream stream = getContentResolver().openOutputStream(uri)) {
+            if (stream == null) throw new IllegalStateException("Destino indisponível.");
+            try (OutputStreamWriter writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8)) {
+                writer.write(buildBackupText());
+                writer.flush();
+            }
+            Toast.makeText(this, "Listas exportadas.", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Não foi possível exportar: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void readBackup(Uri uri) {
+        StringBuilder content = new StringBuilder();
+        try (InputStream stream = getContentResolver().openInputStream(uri)) {
+            if (stream == null) throw new IllegalStateException("Arquivo indisponível.");
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    content.append(line).append('\n');
+                }
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Não foi possível importar: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        applyBackup(parseBackup(content.toString()));
+    }
+
+    private BackupData parseBackup(String content) {
+        BackupData data = new BackupData();
+        String section = "";
+        for (String raw : content.split("\\r?\\n")) {
+            String line = raw.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length() - 1).trim().toLowerCase(Locale.ROOT);
+                continue;
+            }
+            if ("exceptions".equals(section)) {
+                data.exceptions.add(line);
+            } else if ("custom_blocks".equals(section)) {
+                data.customBlocks.add(line);
+            } else if ("apps".equals(section)) {
+                data.apps.add(line);
+            }
+        }
+        return data;
+    }
+
+    private void applyBackup(BackupData data) {
+        Set<String> exceptions = loadWhitelist();
+        Set<String> customs = loadCustomBlocks();
+        Set<String> apps = loadSelectedApps();
+        int oldExceptions = exceptions.size();
+        int oldCustoms = customs.size();
+        int oldApps = apps.size();
+
+        for (String raw : data.exceptions) {
+            String domain = normalizeDomain(raw);
+            if (domain == null) continue;
+            if (isCoveredBy(customs, domain)) continue;
+            exceptions.add(domain);
+        }
+        for (String raw : data.customBlocks) {
+            String domain = normalizeDomain(raw);
+            if (domain == null) continue;
+            if (isCoveredBy(exceptions, domain)) continue;
+            customs.add(domain);
+        }
+        for (String raw : data.apps) {
+            String packageName = validPackage(raw);
+            if (packageName == null) continue;
+            try {
+                getPackageManager().getPackageInfo(packageName, 0);
+                apps.add(packageName);
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
+        }
+
+        int addedExceptions = exceptions.size() - oldExceptions;
+        int addedCustoms = customs.size() - oldCustoms;
+        int addedApps = apps.size() - oldApps;
+        if (addedExceptions == 0 && addedCustoms == 0 && addedApps == 0) {
+            Toast.makeText(this, "Nenhum item novo para importar.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        if (addedExceptions != 0) saveWhitelist(exceptions);
+        if (addedCustoms != 0) saveCustomBlocks(customs);
+        if (addedApps != 0) {
+            Set<String> copy = new TreeSet<>(apps);
+            prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(copy)).apply();
+            BlockerVpnService.setSelectedApps(copy);
+            renderAppsSummary();
+        }
+
+        Toast.makeText(this, "Importado: " + addedExceptions + " exceção(ões), "
+                + addedCustoms + " bloqueio(s), " + addedApps + " app(s).", Toast.LENGTH_LONG).show();
+        if (addedApps != 0 && BlockerVpnService.isRunning()) {
+            restartVpnForApps();
+        }
+    }
+
+    private static final class BackupData {
+        final Set<String> exceptions = new TreeSet<>();
+        final Set<String> customBlocks = new TreeSet<>();
+        final Set<String> apps = new TreeSet<>();
+    }
+
+    private void hideKeyboard() {
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        View focused = getCurrentFocus();
+        if (imm != null && focused != null) {
+            imm.hideSoftInputFromWindow(focused.getWindowToken(), 0);
+        }
+    }
+
+    private String normalizeDomain(String raw) {
+        if (raw == null) return null;
+        String value = raw.trim().toLowerCase(Locale.ROOT);
+        if (value.isEmpty()) return null;
+        if (value.startsWith("*.")) value = value.substring(2);
+
+        int scheme = value.indexOf("://");
+        if (scheme >= 0) value = value.substring(scheme + 3);
+
+        int cut = value.length();
+        int slash = value.indexOf('/');
+        if (slash >= 0) cut = Math.min(cut, slash);
+        int question = value.indexOf('?');
+        if (question >= 0) cut = Math.min(cut, question);
+        int hash = value.indexOf('#');
+        if (hash >= 0) cut = Math.min(cut, hash);
+        int colon = value.indexOf(':');
+        if (colon >= 0) cut = Math.min(cut, colon);
+        if (cut < value.length()) value = value.substring(0, cut);
+
+        while (value.endsWith(".")) value = value.substring(0, value.length() - 1);
+        if (value.isEmpty()) return null;
+
+        try {
+            value = IDN.toASCII(value).toLowerCase(Locale.ROOT);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+        if (value.isEmpty() || value.length() > 253) return null;
+
+        String[] labels = value.split("\\.", -1);
+        if (labels.length < 2) return null;
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63) return null;
+            if (label.charAt(0) == '-' || label.charAt(label.length() - 1) == '-') return null;
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return null;
+            }
+        }
+        if (labels[labels.length - 1].length() < 2) return null;
+        if (value.matches("\\d{1,3}(\\.\\d{1,3}){3}")) return null;
+        return value;
+    }
+
+    private void setStatusDot(int color) {
+        if (statusDot == null) return;
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.OVAL);
+        background.setColor(color);
+        statusDot.setBackground(background);
+    }
+
+    private void onPowerPressed() {
+        if (powerButton != null) {
+            powerButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+        }
+        if (BlockerVpnService.isRunning() || pendingStart || restartingVpn) {
+            stopVpn();
+        } else {
+            requestVpn();
+        }
+    }
+
+    private void refreshPowerButton() {
+        if (powerButton == null || powerLabel == null || powerIcon == null) return;
+        boolean running = BlockerVpnService.isRunning();
+        boolean busy = pendingStart || restartingVpn;
+        boolean failed = !running && !busy && BlockerVpnService.lastError() != null;
+
+        int accentColor;
+        int iconRes;
+        String label;
+        if (running && restartingVpn) {
+            accentColor = ACCENT;
+            iconRes = R.drawable.ic_stop_big;
+            label = "CANCELAR";
+        } else if (running) {
+            accentColor = GREEN;
+            iconRes = R.drawable.ic_stop_big;
+            label = "DESLIGAR PROTEÇÃO";
+        } else if (busy) {
+            accentColor = ACCENT;
+            iconRes = R.drawable.ic_stop_big;
+            label = "CANCELAR";
+        } else if (failed) {
+            accentColor = RED;
+            iconRes = R.drawable.ic_power;
+            label = "TENTAR NOVAMENTE";
+        } else {
+            accentColor = ACCENT;
+            iconRes = R.drawable.ic_power;
+            label = "LIGAR PROTEÇÃO";
+        }
+
+        powerButton.setBackground(powerButtonBackground(accentColor, running));
+        powerRing.setBackground(powerRingBackground(accentColor, running));
+        powerIcon.setImageResource(iconRes);
+        powerIcon.setColorFilter(accentColor);
+        powerLabel.setText(label);
+        powerLabel.setTextColor(accentColor);
+        powerButton.setContentDescription(label);
+    }
+
+    private GradientDrawable powerRingBackground(int color, boolean active) {
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.OVAL);
+        background.setColor(Color.TRANSPARENT);
+        background.setStroke(dp(active ? 2 : 1),
+                active ? withAlpha(color, 150) : Color.parseColor("#3A2A4F"));
+        return background;
+    }
+
+    private GradientDrawable powerButtonBackground(int color, boolean active) {
+        int start = active ? Color.parseColor("#1D3326") : Color.parseColor("#2A1A3D");
+        int end = active ? Color.parseColor("#111C16") : Color.parseColor("#140D1E");
+        GradientDrawable background = new GradientDrawable(
+                GradientDrawable.Orientation.TL_BR, new int[]{start, end});
+        background.setShape(GradientDrawable.OVAL);
+        background.setStroke(dp(1), withAlpha(color, active ? 120 : 80));
+        return background;
+    }
+
+    private static int withAlpha(int color, int alpha) {
+        return Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color));
+    }
+
+    private void requestVpn() {
+        restartingVpn = false;
+        handler.removeCallbacks(restartVpnTask);
+        pendingStart = true;
+        Intent prepare = VpnService.prepare(this);
+        if (prepare != null) {
+            startActivityForResult(prepare, REQ_VPN);
+        } else {
+            startVpn();
+        }
+    }
+
+    private void startVpn() {
+        prefs.edit().putBoolean(BlockerVpnService.KEY_AUTO_START, true).apply();
+        Intent intent = new Intent(this, BlockerVpnService.class);
+        intent.setAction(BlockerVpnService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(intent);
+        } else {
+            startService(intent);
+        }
+        statusText.setText("Iniciando...");
+        statusText.setTextColor(ACCENT);
+        statusDetail.setText("Aguardando a VPN local subir.");
+    }
+
+    private void stopVpn() {
+        prefs.edit().putBoolean(BlockerVpnService.KEY_AUTO_START, false).apply();
+        Intent intent = new Intent(this, BlockerVpnService.class);
+        intent.setAction(BlockerVpnService.ACTION_STOP);
+        startService(intent);
+        restartingVpn = false;
+        handler.removeCallbacks(restartVpnTask);
+        pendingStart = false;
+        statusText.setText("Desativado");
+        statusText.setTextColor(MUTED);
+        statusDetail.setText("O bloqueio foi desligado.");
+    }
+
+    private void refresh() {
+        boolean running = BlockerVpnService.isRunning();
+        if (statusText == null) return;
+        if (running && restartingVpn) {
+            statusText.setText("Reiniciando...");
+            statusText.setTextColor(ACCENT);
+            setStatusDot(ACCENT);
+            statusDetail.setText("Aplicando a seleção de apps na VPN.");
+        } else if (running) {
+            pendingStart = false;
+            statusText.setText("Protegido");
+            statusText.setTextColor(GREEN);
+            setStatusDot(GREEN);
+            Set<String> selectedApps = BlockerVpnService.selectedApps();
+            statusDetail.setText(selectedApps.isEmpty()
+                    ? "Bloqueando consultas DNS em todo o aparelho."
+                    : "Bloqueando consultas DNS de " + selectedApps.size() + " app(s) selecionado(s).");
+        } else if (BlockerVpnService.lastError() != null) {
+            pendingStart = false;
+            statusText.setText("Falha ao ativar");
+            statusText.setTextColor(RED);
+            setStatusDot(RED);
+            statusDetail.setText(BlockerVpnService.lastError());
+        } else if (restartingVpn || pendingStart) {
+            statusText.setText("Iniciando...");
+            statusText.setTextColor(ACCENT);
+            setStatusDot(ACCENT);
+            statusDetail.setText("Aguardando a VPN local subir.");
+        } else {
+            statusText.setText("Desativado");
+            statusText.setTextColor(MUTED);
+            setStatusDot(Color.parseColor("#4A3A60"));
+            statusDetail.setText("Ative o bloqueio para o Android pedir autorização da VPN.");
+        }
+        refreshPowerButton();
+        if (blockedValue != null) {
+            blockedValue.setText(NumberFormat.getIntegerInstance(new Locale("pt", "BR"))
+                    .format(BlockerVpnService.blockedCount()));
+        }
+        renderAppsSummary();
+        renderHistory();
+        refreshBatteryCard();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_NOTIFICATIONS) {
+            handler.postDelayed(this::maybeShowBatteryPrompt, 350);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_EXPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                writeBackup(data.getData());
+            }
+            return;
+        }
+        if (requestCode == REQ_IMPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                readBackup(data.getData());
+            }
+            return;
+        }
+        if (requestCode == REQ_VPN) {
+            if (resultCode == RESULT_OK) {
+                startVpn();
+            } else {
+                pendingStart = false;
+                refresh();
+                statusDetail.setText("Autorização da VPN cancelada.");
+            }
+        }
+    }
+}
