@@ -2,22 +2,38 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
-## Release 1.0.1
+## Release 1.0.2
 
-- APK assinado: `dist/SnoopBlocker-1.0.1.apk`
-- Tamanho: `1.538.094` bytes (aprox. 1,47 MB)
-- SHA-256: `73282F4E5701788F3C15C77ED295B593619EB07E258112350A427272F1ECA819`
+- APK assinado: `dist/SnoopBlocker-1.0.2.apk`
+- Tamanho: `1.538.790` bytes (aprox. 1,47 MB)
+- SHA-256: `AE95A79B517974EC5B097120E05A9D7170B8E105360A343181AE3DA8CEA02812`
 - Pacote: `com.xsnoopx.snoopblocker`
-- Versão: `1.0.1` (versionCode `9`)
+- Versão: `1.0.2` (versionCode `10`)
 - Android mínimo: 8.0 (API 26)
 - Alvo: Android 15 (API 35)
 - Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
 - SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
 
 Página do app: <https://snoop-apps.pages.dev/#apps>  
-Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.1>
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.2>
 
 O APK de debug **não** é publicado. A release usa a mesma keystore do Snoop Gallery para permitir atualização por cima das versões futuras.
+
+## Correções da 1.0.2
+
+### CPU, aquecimento e bateria
+
+- O leitor da interface VPN não fica mais em loop quando o Android retorna leitura vazia; antes, uma leitura `0` podia consumir 100% de um núcleo sem parar.
+- A notificação persistente passa a ser atualizada no máximo a cada 2 segundos. Antes, cada consulta bloqueada disparava uma atualização de notificação, o que pesava em páginas com muitos anúncios.
+- O painel do app só atualiza o status enquanto a tela está visível; ao ir para segundo plano, a atualização periódica para.
+
+### Proteção após atualização
+
+- Se o APK for atualizado com a proteção ligada, o app reabre a VPN automaticamente em vez de ficar com o status “Desativado”.
+
+### Diagnóstico de anúncios teimosos
+
+- O texto de limitações agora explica que anúncios já carregados exigem force-stop do app/navegador e que o DNS seguro do Chrome (DoH) e o Private DNS do Android podem escapar do bloqueio.
 
 ## Correções da 1.0.1
 

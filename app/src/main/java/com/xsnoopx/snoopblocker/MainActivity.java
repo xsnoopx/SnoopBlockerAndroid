@@ -131,23 +131,39 @@ public class MainActivity extends Activity {
             optionsExpanded = savedInstanceState.getBoolean(STATE_OPTIONS_EXPANDED, false);
         }
         buildUi();
+        boolean wasRunning = prefs.getBoolean("running", false);
         boolean askedNotifications = maybeAskNotifications();
         if (!askedNotifications) {
             handler.postDelayed(this::maybeShowBatteryPrompt, 650);
         }
-        handler.post(refreshTask);
-        handler.postDelayed(() -> maybeCheckForUpdates(true), 1800);
+        // O refresh periódico só roda enquanto a tela está visível (onResume).
+        // Uma atualização do APK encerra o processo e a VPN. Se a proteção
+        // estava ligada antes, restaure-a sem obrigar o usuário a tocar de novo.
+        handler.postDelayed(() -> {
+            if (wasRunning && !BlockerVpnService.isRunning() && !pendingStart) {
+                requestVpn();
+            }
+        }, 700);
+        handler.postDelayed(() -> maybeCheckForUpdates(true), 2400);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        handler.removeCallbacks(refreshTask);
+        handler.post(refreshTask);
         refresh();
         if (pendingUpdateFile != null && UpdateManager.canInstall(this)) {
             File apk = pendingUpdateFile;
             pendingUpdateFile = null;
             installUpdate(apk);
         }
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(refreshTask);
+        super.onPause();
     }
 
     @Override
@@ -442,7 +458,7 @@ public class MainActivity extends Activity {
         infoTitle.setLetterSpacing(0.14f);
         infoCard.addView(infoTitle);
         TextView infoBody = text(
-                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.",
+                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.\n\nAnúncio dentro de app: se ele já estava carregado antes de ligar a proteção, force a parada do app e abra de novo; o DNS só bloqueia consultas novas.\n\nSe ainda aparecer anúncio no Chrome, desligue o DNS seguro dele: Configurações do Chrome > Privacidade e segurança > Usar DNS seguro.",
                 13, TEXT, false);
         infoBody.setPadding(0, dp(7), 0, 0);
         infoBody.setLineSpacing(dp(3), 1f);
@@ -470,7 +486,7 @@ public class MainActivity extends Activity {
         limitTitle.setPadding(0, dp(16), 0, 0);
         infoCard.addView(limitTitle);
         TextView limitBody = text(
-                "Bloqueio por domínio. Não remove anúncios internos do YouTube, nem anúncios servidos pelo mesmo domínio do site. Apps com DNS próprio (DoH) podem escapar. O Android mantém o ícone de VPN visível.",
+                "Bloqueio por domínio. Não remove anúncios internos do YouTube, nem anúncios servidos pelo mesmo domínio do site. Apps com DNS próprio (DoH) podem escapar. DNS privado do Android (Configurações > Rede > DNS privado) também pode passar por fora; use Automático ou Desativado. O Android mantém o ícone de VPN visível.",
                 13, MUTED, false);
         limitBody.setPadding(0, dp(7), 0, 0);
         limitBody.setLineSpacing(dp(3), 1f);
@@ -1752,6 +1768,16 @@ public class MainActivity extends Activity {
         statusDetail.setText("O bloqueio foi desligado.");
     }
 
+    private boolean hasStrictPrivateDns() {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        try {
+            String mode = Settings.Global.getString(getContentResolver(), "private_dns_mode");
+            return "hostname".equals(mode);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private void refresh() {
         boolean running = BlockerVpnService.isRunning();
         if (statusText == null) return;
@@ -1766,9 +1792,13 @@ public class MainActivity extends Activity {
             statusText.setTextColor(GREEN);
             setStatusDot(GREEN);
             Set<String> selectedApps = BlockerVpnService.selectedApps();
-            statusDetail.setText(selectedApps.isEmpty()
+            String detail = selectedApps.isEmpty()
                     ? "Bloqueando consultas DNS em todo o aparelho."
-                    : "Bloqueando consultas DNS de " + selectedApps.size() + " app(s) selecionado(s).");
+                    : "Bloqueando consultas DNS de " + selectedApps.size() + " app(s) selecionado(s).";
+            if (hasStrictPrivateDns()) {
+                detail += " DNS privado ativo pode ignorar o bloqueio.";
+            }
+            statusDetail.setText(detail);
         } else if (BlockerVpnService.lastError() != null) {
             pendingStart = false;
             statusText.setText("Falha ao ativar");

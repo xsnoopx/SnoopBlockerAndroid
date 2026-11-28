@@ -17,6 +17,7 @@ import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.util.Log;
 import android.widget.RemoteViews;
 
@@ -77,6 +78,7 @@ public class BlockerVpnService extends VpnService {
     private volatile boolean stopping;
     private volatile boolean starting;
     private volatile boolean startFromBoot;
+    private volatile long lastNotificationUpdate;
     private HashSet<String> blockedDomains;
     private volatile DnsUpstream upstreamDns;
     private volatile List<DnsUpstream> upstreamCandidates = Collections.emptyList();
@@ -365,7 +367,18 @@ public class BlockerVpnService extends VpnService {
         try {
             while (running) {
                 int length = input.read(packet);
-                if (length <= 0) continue;
+                if (length < 0) break;
+                if (length == 0) {
+                    // Alguns kernels retornam 0 sem bloquear quando não há pacote.
+                    // Sem esta pausa o leitor vira um loop de 100% de CPU.
+                    try {
+                        Thread.sleep(20);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                    continue;
+                }
                 byte[] response = handlePacket(packet, length);
                 if (response != null) {
                     output.write(response);
@@ -715,6 +728,9 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void maybeUpdateNotification() {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastNotificationUpdate < 2000) return;
+        lastNotificationUpdate = now;
         updateNotification("Protegido", "VPN local ativa");
     }
 
