@@ -2,22 +2,37 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
-## Release 1.0.0
+## Release 1.0.1
 
-- APK assinado: `dist/SnoopBlocker-1.0.0.apk`
-- Tamanho: `1.536.622` bytes (aprox. 1,47 MB)
-- SHA-256: `090EA4D439F827DBB6C61A161FA190220228347F36F63A6911A8C29EB66CDF97`
+- APK assinado: `dist/SnoopBlocker-1.0.1.apk`
+- Tamanho: `1.538.094` bytes (aprox. 1,47 MB)
+- SHA-256: `73282F4E5701788F3C15C77ED295B593619EB07E258112350A427272F1ECA819`
 - Pacote: `com.xsnoopx.snoopblocker`
-- Versão: `1.0.0` (versionCode `8`)
+- Versão: `1.0.1` (versionCode `9`)
 - Android mínimo: 8.0 (API 26)
 - Alvo: Android 15 (API 35)
 - Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
 - SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
 
 Página do app: <https://snoop-apps.pages.dev/#apps>  
-Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.0>
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.1>
 
 O APK de debug **não** é publicado. A release usa a mesma keystore do Snoop Gallery para permitir atualização por cima das versões futuras.
+
+## Correções da 1.0.1
+
+### DNS acompanha a troca de rede
+
+- O DNS de encaminhamento agora é escolhido entre as redes físicas reais (Wi-Fi/celular), ignorando a própria interface VPN.
+- Ao conectar em outra Wi-Fi, sair do alcance ou trocar para dados móveis, o app atualiza os servidores DNS automaticamente.
+- A consulta tenta os DNS físicos em ordem de prioridade e, se um não responder, usa o próximo. Isso evita que a VPN fique presa no DNS da rede anterior.
+- O socket de DNS é preso à rede escolhida, para não consultar o servidor errado quando há Wi-Fi e celular ativos ao mesmo tempo.
+
+### Wi-Fi com portal de login
+
+- O Android não abre a página de portal (hotel, aeroporto, faculdade) enquanto uma VPN está ativa. O app agora explica o procedimento no card **Como funciona**: desligar a proteção, concluir o login e ligar de novo.
+- As consultas de validação de internet (connectivitycheck.gstatic.com e connectivitycheck.android.com) não estão na lista de bloqueio.
+- Os domínios principais do Spotify (api.spotify.com, spclient.wg.spotify.com, apresolve.spotify.com, dealer.spotify.com, open.spotify.com e accounts.spotify.com) também não estão bloqueados. O que impede o Spotify de carregar nessa situação é a Wi-Fi ainda sem login, não a lista.
 
 ## Novidades da 1.0.0
 
@@ -68,7 +83,7 @@ O APK de debug **não** é publicado. A release usa a mesma keystore do Snoop Ga
 Para instalar por ADB:
 
 ```powershell
-adb install -r "E:\Projects\SnoopBlockerAndroid\dist\SnoopBlocker-1.0.0.apk"
+adb install -r "E:\Projects\SnoopBlockerAndroid\dist\SnoopBlocker-1.0.1.apk"
 ```
 
 ## Atualização automática: contrato do site
@@ -79,12 +94,12 @@ O app lê a chave `blocker-android` em `updates.json`:
 "blocker-android": {
   "name": "Snoop Blocker",
   "android": {
-    "versionCode": 8,
-    "versionName": "1.0.0",
-    "url": "https://snoop-apps.pages.dev/downloads/SnoopBlocker-1.0.0.apk",
-    "file": "SnoopBlocker-1.0.0.apk",
-    "size": 1536622,
-    "sha256": "090ea4d439f827dbb6c61a161fa190220228347f36f63a6911a8c29eb66cdf97",
+    "versionCode": 9,
+    "versionName": "1.0.1",
+    "url": "https://snoop-apps.pages.dev/downloads/SnoopBlocker-1.0.1.apk",
+    "file": "SnoopBlocker-1.0.1.apk",
+    "size": 1538094,
+    "sha256": "73282f4e5701788f3c15c77ed295b593619eb07e258112350a427272f1eca819",
     "notes": "..."
   }
 }
@@ -117,19 +132,27 @@ storeFile=E:/Projects/SnoopBlockerAndroid/keystore/snoop-release.jks
 
 O `.gitignore` já bloqueia `keystore.properties`, `keystore/`, `*.jks`, builds, imagens do emulador e artefatos de teste.
 
-## Testes da 1.0.0
+## Testes da 1.0.1
 
 Emulador Android 14 (API 34), `emulator-5556`:
 
-- Instalação da release assinada por cima da build anterior: OK.
+- Instalação da release assinada 1.0.0 → 1.0.1: OK, dados e assinatura preservados.
 - `apksigner verify`: APK Signature Scheme v2 válido, um signatário, RSA-4096: OK.
-- Tela desligada: controle roxo centralizado, **LIGAR PROTEÇÃO** e rodapé `VERSÃO 1.0.0 • ATUALIZAÇÃO AUTOMÁTICA`: OK.
+- VPN ativa: resolução de example.com e connectivitycheck.gstatic.com: OK.
+- Bloqueio de ads.spotify.com: resposta unknown host com a VPN ativa: OK.
+- Domínios principais do Spotify e de validação de portal: resolução normal com a VPN ativa: OK.
+- Troca de Wi-Fi (desligar/ligar): o app recebeu as mudanças de rede e o DNS voltou a responder: OK.
+- Tela desligada: controle roxo centralizado, **LIGAR PROTEÇÃO** e rodapé **VERSÃO 1.0.1**: OK.
 - Tela ativa: anel verde, ícone quadrado de parar e **DESLIGAR PROTEÇÃO**: OK.
+- Novo texto sobre portal de login no card **Como funciona**: OK.
+- Card **Atualizações** e verificação ao vivo: OK.
+
+## Testes da 1.0.0
+
 - Permissão de VPN do Android: OK.
 - Notificação em cápsula visível na gaveta, com **Protegido**, **VPN local ativa**, contador, domínios e ação de parar: OK.
 - Botão de parar da notificação encerrou a VPN e removeu a notificação: OK.
-- Card **Atualizações** com switch **Atualização automática**, status da versão e **VERIFICAR AGORA**: OK.
-- Verificação ao vivo contra `https://snoop-apps.pages.dev/updates.json` após o deploy: retornou **Você está na versão mais recente (1.0.0)**: OK.
+- Verificação ao vivo contra updates.json retornou **Você está na versão mais recente (1.0.0)**: OK.
 
 ## Limitações
 
@@ -138,6 +161,7 @@ Emulador Android 14 (API 34), `emulator-5556`:
 - Apps com DNS próprio (DoH) ou IP fixo podem escapar.
 - DNS via TCP ainda não é tratado; consultas UDP são o foco.
 - O Private DNS do Android pode interferir; se necessário, deixe em Automático/Desligado.
+- Em Wi-Fi com portal de login (hotel, aeroporto, faculdade), o Android exige desligar a VPN para concluir o login. O app orienta esse procedimento; não é possível abrir o portal por dentro da VPN.
 - A seleção **Apps na VPN** lista apps com tela inicial.
 - O histórico é apenas da sessão e fica em memória.
 - A reativação após reiniciar depende do boot e das permissões de bateria do fabricante.

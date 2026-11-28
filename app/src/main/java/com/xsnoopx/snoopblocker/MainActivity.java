@@ -442,7 +442,7 @@ public class MainActivity extends Activity {
         infoTitle.setLetterSpacing(0.14f);
         infoCard.addView(infoTitle);
         TextView infoBody = text(
-                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.",
+                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.",
                 13, TEXT, false);
         infoBody.setPadding(0, dp(7), 0, 0);
         infoBody.setLineSpacing(dp(3), 1f);
