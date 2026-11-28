@@ -145,6 +145,7 @@ Emulador Android 14 (API 34), `emulator-5556`:
 - Tela desligada: controle roxo centralizado, **LIGAR PROTEÇÃO** e rodapé **VERSÃO 1.0.1**: OK.
 - Tela ativa: anel verde, ícone quadrado de parar e **DESLIGAR PROTEÇÃO**: OK.
 - Novo texto sobre portal de login no card **Como funciona**: OK.
+- Atualização automática 1.0.0 → 1.0.1: aviso de versão, download, conferência SHA-256, confirmação do Android e reinício na 1.0.1: OK.
 - Card **Atualizações** e verificação ao vivo: OK.
 
 ## Testes da 1.0.0
