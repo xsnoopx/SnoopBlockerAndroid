@@ -78,6 +78,9 @@ public class BlockerVpnService extends VpnService {
     private static volatile Set<String> whitelist = Collections.emptySet();
     private static volatile Set<String> customBlocks = Collections.emptySet();
     private static volatile Set<String> selectedApps = Collections.emptySet();
+    private static final AtomicLong totalQueries = new AtomicLong();
+    private static volatile long startedAt;
+    private static volatile String upstreamLabel;
     private static final Object historyLock = new Object();
     private static final LinkedHashMap<String, Integer> blockedHistory = new LinkedHashMap<>();
     private static final LinkedHashMap<String, Integer> allowedHistory = new LinkedHashMap<>();
@@ -100,6 +103,21 @@ public class BlockerVpnService extends VpnService {
 
     public static boolean isRunning() {
         return running;
+    }
+
+    /** Consultas DNS que entraram na VPN desde que a protecao ligou. */
+    public static long totalQueries() {
+        return totalQueries.get();
+    }
+
+    /** elapsedRealtime em que a protecao subiu; 0 quando esta desligada. */
+    public static long startedAt() {
+        return startedAt;
+    }
+
+    /** DNS usado para repassar as consultas liberadas. */
+    public static String upstreamLabel() {
+        return upstreamLabel;
     }
 
     public static long blockedCount() {
@@ -324,6 +342,7 @@ public class BlockerVpnService extends VpnService {
             if (stopping) return;
 
             upstreamDns = chooseUpstreamDns();
+            upstreamLabel = labelFor(upstreamDns);
             int attempts = startFromBoot ? 30 : 1;
             for (int attempt = 0; attempt < attempts && !stopping; attempt++) {
                 Intent prepare = VpnService.prepare(this);
@@ -371,6 +390,8 @@ public class BlockerVpnService extends VpnService {
             input = new FileInputStream(tun.getFileDescriptor());
             output = new FileOutputStream(tun.getFileDescriptor());
             blockedQueries.set(0);
+            totalQueries.set(0);
+            startedAt = SystemClock.elapsedRealtime();
             clearBlockedHistory();
             running = true;
             lastError = null;
@@ -455,6 +476,7 @@ public class BlockerVpnService extends VpnService {
     private void refreshUpstreamDns() {
         if (stopping) return;
         DnsUpstream dns = chooseUpstreamDns();
+        upstreamLabel = labelFor(dns);
         if (dns != null) {
             Log.i(TAG, "DNS upstream atualizado: " + dns.dns.getHostAddress());
         }
@@ -498,6 +520,10 @@ public class BlockerVpnService extends VpnService {
         return upstreamDns;
     }
 
+    private static String labelFor(DnsUpstream dns) {
+        return dns == null || dns.dns == null ? null : dns.dns.getHostAddress();
+    }
+
     private void readLoop() {
         byte[] packet = new byte[32767];
         try {
@@ -528,6 +554,7 @@ public class BlockerVpnService extends VpnService {
         } finally {
             if (running) {
                 running = false;
+                startedAt = 0;
                 closeTun();
                 prefs.edit().putBoolean("running", false).apply();
                 try {
@@ -563,6 +590,7 @@ public class BlockerVpnService extends VpnService {
         byte[] dns = Arrays.copyOfRange(packet, dnsStart, dnsStart + dnsLength);
         DnsQuery query = parseQuery(dns);
         if (query == null) return null;
+        totalQueries.incrementAndGet();
 
         byte[] answer;
         if (isBlocked(query.name)) {
@@ -1050,6 +1078,8 @@ public class BlockerVpnService extends VpnService {
             reader = null;
         }
         blockedQueries.set(0);
+        totalQueries.set(0);
+        startedAt = 0;
         if (prefs != null) prefs.edit().putBoolean("running", false).apply();
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);

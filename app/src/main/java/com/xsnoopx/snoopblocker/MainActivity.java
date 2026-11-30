@@ -22,6 +22,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
@@ -96,6 +97,12 @@ public class MainActivity extends Activity {
     private TextView statusText;
     private TextView statusDetail;
     private TextView blockedValue;
+    private TextView diagnosticsQueries;
+    private TextView diagnosticsUpstream;
+    private TextView diagnosticsPrivateDns;
+    private TextView diagnosticsApps;
+    private TextView privateDnsAction;
+    private TextView appsFilterAction;
     private TextView domainedValue;
     private TextView whitelistTitle;
     private EditText whitelistInput;
@@ -659,6 +666,7 @@ public class MainActivity extends Activity {
         addCustomBlockCard(optionsContainer);
         addAppsCard(optionsContainer);
         addHistoryCard(optionsContainer);
+        addDiagnosticsCard(optionsContainer);
         addBatteryCard(optionsContainer);
         addUpdateCard(optionsContainer);
         addBackupCard(optionsContainer);
@@ -1205,6 +1213,7 @@ public class MainActivity extends Activity {
             BlockerVpnService.clearAllowedHistory();
             historySignature = "";
             renderHistory();
+        refreshDiagnostics();
             Toast.makeText(this, "Histórico limpo.", Toast.LENGTH_SHORT).show();
         });
         header.addView(clear);
@@ -1234,6 +1243,7 @@ public class MainActivity extends Activity {
         historyCard.addView(historyList, matchWrap());
         refreshHistoryTabs();
         renderHistory();
+        refreshDiagnostics();
     }
 
     private TextView historyTab(String label, boolean allowed) {
@@ -1246,6 +1256,7 @@ public class MainActivity extends Activity {
             historySignature = "";
             refreshHistoryTabs();
             renderHistory();
+        refreshDiagnostics();
         });
         return tab;
     }
@@ -1359,6 +1370,7 @@ public class MainActivity extends Activity {
         saveCustomBlocks(domains);
         historySignature = "";
         renderHistory();
+        refreshDiagnostics();
         Toast.makeText(this, "Bloqueado: " + domain, Toast.LENGTH_SHORT).show();
     }
 
@@ -1463,6 +1475,145 @@ public class MainActivity extends Activity {
             row.addView(remove);
 
             whitelistList.addView(row, matchWrap());
+        }
+    }
+
+    private TextView diagnosticLine(LinearLayout card) {
+        TextView line = text("", 12, TEXT, false);
+        line.setPadding(0, dp(7), 0, 0);
+        line.setLineSpacing(dp(2), 1f);
+        card.addView(line);
+        return line;
+    }
+
+    private void setDiagnostic(TextView view, String label, String value, int color) {
+        String next = label + ": " + value;
+        if (!next.contentEquals(view.getText())) view.setText(next);
+        view.setTextColor(color);
+    }
+
+    private void addDiagnosticsCard(LinearLayout root) {
+        LinearLayout diagCard = card(CARD_2);
+        LinearLayout.LayoutParams cardParams = matchWrap();
+        cardParams.setMargins(0, dp(16), 0, 0);
+        root.addView(diagCard, cardParams);
+
+        TextView title = text("DIAGNÓSTICO", 10, ACCENT, true);
+        title.setLetterSpacing(0.14f);
+        diagCard.addView(title);
+
+        TextView description = text(
+                "Estes números mostram se o DNS do aparelho está passando mesmo pelo bloqueador. "
+                        + "Com a proteção ligada, as consultas recebidas precisam subir quando você navega.",
+                12, MUTED, false);
+        description.setPadding(0, dp(6), 0, 0);
+        description.setLineSpacing(dp(2), 1f);
+        diagCard.addView(description);
+
+        diagnosticsQueries = diagnosticLine(diagCard);
+        diagnosticsUpstream = diagnosticLine(diagCard);
+        diagnosticsPrivateDns = diagnosticLine(diagCard);
+        diagnosticsApps = diagnosticLine(diagCard);
+
+        privateDnsAction = pill("ABRIR AJUSTES DE DNS PRIVADO", Color.parseColor("#2B2038"), TEXT);
+        privateDnsAction.setContentDescription("Abrir as configurações de DNS privado do Android");
+        privateDnsAction.setOnClickListener(v -> openPrivateDnsSettings());
+        LinearLayout.LayoutParams privateDnsParams = matchWrap();
+        privateDnsParams.setMargins(0, dp(12), 0, 0);
+        diagCard.addView(privateDnsAction, privateDnsParams);
+
+        appsFilterAction = pill("FILTRAR TODOS OS APPS", Color.parseColor("#2B2038"), TEXT);
+        appsFilterAction.setContentDescription("Voltar a passar o DNS de todos os aplicativos pelo bloqueador");
+        appsFilterAction.setOnClickListener(v -> filterAllApps());
+        LinearLayout.LayoutParams appsParams = matchWrap();
+        appsParams.setMargins(0, dp(8), 0, 0);
+        diagCard.addView(appsFilterAction, appsParams);
+
+        TextView hint = text(
+                "Se as consultas ficarem em 0 com a proteção ligada, o aparelho resolve nomes por fora do "
+                        + "bloqueador: DNS privado ligado, DNS seguro do Chrome ou outro app de VPN. "
+                        + "Enquanto isso, nenhum anúncio é bloqueado.",
+                11, MUTED, false);
+        hint.setPadding(0, dp(10), 0, 0);
+        hint.setLineSpacing(dp(2), 1f);
+        diagCard.addView(hint);
+
+        refreshDiagnostics();
+    }
+
+    private void refreshDiagnostics() {
+        if (diagnosticsQueries == null) return;
+        NumberFormat format = NumberFormat.getIntegerInstance(new Locale("pt", "BR"));
+        boolean running = BlockerVpnService.isRunning();
+        long received = BlockerVpnService.totalQueries();
+        String queries = running
+                ? format.format(received) + " recebidas · " + format.format(BlockerVpnService.blockedCount()) + " bloqueadas"
+                : "proteção desligada";
+        setDiagnostic(diagnosticsQueries, "Consultas DNS", queries,
+                running && received == 0 ? Color.parseColor("#FFD7B0") : TEXT);
+        String upstream = BlockerVpnService.upstreamLabel();
+        setDiagnostic(diagnosticsUpstream, "DNS upstream", upstream == null ? "aguardando" : upstream, TEXT);
+        String mode = privateDnsMode();
+        setDiagnostic(diagnosticsPrivateDns, "DNS privado", privateDnsState(mode),
+                "hostname".equals(mode) ? Color.parseColor("#FFD7B0") : TEXT);
+        privateDnsAction.setVisibility("hostname".equals(mode) ? View.VISIBLE : View.GONE);
+        int appCount = BlockerVpnService.selectedApps().size();
+        setDiagnostic(diagnosticsApps, "Apps filtrados", appCount == 0 ? "todos" : appCount + " app(s)", TEXT);
+        appsFilterAction.setVisibility(appCount == 0 ? View.GONE : View.VISIBLE);
+    }
+
+    private String privateDnsMode() {
+        if (Build.VERSION.SDK_INT < 28) return "off";
+        try {
+            String mode = Settings.Global.getString(getContentResolver(), "private_dns_mode");
+            return mode == null ? "off" : mode;
+        } catch (Exception e) {
+            return "off";
+        }
+    }
+
+    private String privateDnsState(String mode) {
+        if (Build.VERSION.SDK_INT < 28) return "sem suporte neste Android";
+        if ("off".equals(mode)) return "desligado";
+        if ("opportunistic".equals(mode)) return "automático";
+        if ("hostname".equals(mode)) {
+            try {
+                String host = Settings.Global.getString(getContentResolver(), "private_dns_specifier");
+                return host == null || host.isEmpty() ? "nome do provedor" : host;
+            } catch (Exception e) {
+                return "nome do provedor";
+            }
+        }
+        return mode;
+    }
+
+    private void openPrivateDnsSettings() {
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                startActivity(new Intent("android.settings.PRIVATE_DNS_SETTINGS"));
+            } else {
+                startActivity(new Intent(Settings.ACTION_WIRELESS_SETTINGS));
+            }
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Settings.ACTION_WIRELESS_SETTINGS));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "Abra Configurações > Rede > DNS privado.", Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    private void filterAllApps() {
+        Set<String> empty = new TreeSet<>();
+        prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(empty)).apply();
+        BlockerVpnService.setSelectedApps(empty);
+        renderAppsSummary();
+        refreshDiagnostics();
+        if (BlockerVpnService.isRunning()) {
+            restartVpnForApps();
+            Toast.makeText(this, "Filtro removido: o DNS de todos os apps passa pelo bloqueador.", Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, "Filtro removido: todos os apps serão bloqueados.", Toast.LENGTH_LONG).show();
         }
     }
 
@@ -2232,10 +2383,21 @@ public class MainActivity extends Activity {
             String detail = selectedApps.isEmpty()
                     ? "Bloqueando consultas DNS em todo o aparelho."
                     : "Bloqueando consultas DNS de " + selectedApps.size() + " app(s) selecionado(s).";
+            int detailColor = MUTED;
+            long received = BlockerVpnService.totalQueries();
+            if (received > 0) {
+                detail += " " + NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(received)
+                        + " consultas DNS recebidas.";
+            } else if (BlockerVpnService.startedAt() > 0
+                    && SystemClock.elapsedRealtime() - BlockerVpnService.startedAt() > 40000) {
+                detail = "Nenhuma consulta DNS chegou ao bloqueador. Veja o DIAGNÓSTICO em + Opções.";
+                detailColor = Color.parseColor("#FFD7B0");
+            }
             if (hasStrictPrivateDns()) {
                 detail += " DNS privado ativo pode ignorar o bloqueio.";
             }
             statusDetail.setText(detail);
+            statusDetail.setTextColor(detailColor);
         } else if (BlockerVpnService.lastError() != null) {
             pendingStart = false;
             statusText.setText("Falha ao ativar");
@@ -2261,6 +2423,7 @@ public class MainActivity extends Activity {
         }
         renderAppsSummary();
         renderHistory();
+        refreshDiagnostics();
         refreshBatteryCard();
     }
 

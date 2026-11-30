@@ -2,6 +2,30 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
+## Release 1.0.6
+
+- APK assinado: `dist/SnoopBlocker-1.0.6.apk`
+- Tamanho: `1.555.406` bytes (aprox. 1,48 MB)
+- SHA-256: `D8E9F5AA2A77A039C4582E41F63E334B5E9FA7922029249F40352958483E9BF4`
+- Pacote: `com.xsnoopx.snoopblocker`
+- Versão: `1.0.6` (versionCode `14`)
+- Android mínimo: 8.0 (API 26)
+- Alvo: Android 15 (API 35)
+- Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
+- SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
+
+Página do app: <https://snoop-apps.pages.dev/#apps>  
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.6>
+
+## Novidades da 1.0.6
+
+### Diagnóstico: agora dá para ver se o DNS está passando pelo bloqueador
+
+- Novo cartão **DIAGNÓSTICO** em MOSTRAR + OPÇÕES: consultas DNS recebidas, bloqueadas, DNS upstream em uso, estado do DNS privado do Android e quais apps estão filtrados.
+- O status "Protegido" passa a mostrar quantas consultas DNS foram recebidas na sessão. Se ficar em 0 com a proteção ligada, o aparelho resolve nomes por fora do bloqueador (DNS privado, DNS seguro do Chrome ou outro app de VPN) — e nenhum anúncio é bloqueado.
+- Quando o DNS privado do Android está configurado com um nome (por exemplo `dns.google`), o cartão mostra o nome em destaque e um botão que abre a tela de DNS privado para desligar.
+- O cartão mostra também se a VPN está filtrada por apps e oferece o botão FILTRAR TODOS OS APPS para voltar ao padrão.
+
 ## Release 1.0.5
 
 - APK assinado: `dist/SnoopBlocker-1.0.5.apk`
