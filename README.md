@@ -2,20 +2,42 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
-## Release 1.0.4
+## Release 1.0.5
 
-- APK assinado: `dist/SnoopBlocker-1.0.4.apk`
-- Tamanho: `1.552.706` bytes (aprox. 1,48 MB)
-- SHA-256: `774530E59C91D6D1C816B30ED1994759000104E9FDE8A86B24D42DA70670BE92`
+- APK assinado: `dist/SnoopBlocker-1.0.5.apk`
+- Tamanho: `1.553.162` bytes (aprox. 1,48 MB)
+- SHA-256: `BDBFFB0E540BB3A3912B2CFACE3CEDD96E06EAD794A8590B30A1876AECC4C06C`
 - Pacote: `com.xsnoopx.snoopblocker`
-- Versão: `1.0.4` (versionCode `12`)
+- Versão: `1.0.5` (versionCode `13`)
 - Android mínimo: 8.0 (API 26)
 - Alvo: Android 15 (API 35)
 - Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
 - SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
 
 Página do app: <https://snoop-apps.pages.dev/#apps>  
-Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.4>
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.5>
+
+## Novidades da 1.0.5
+
+### Corrigido: o app fechava ao desativar ou reativar as notificações
+
+- O sino recriava o canal de notificação da VPN com outra importância. Como o canal estava em uso pelo serviço em primeiro plano, o Android lançava `SecurityException: Not allowed to delete channel ... with a foreground service` e encerrava o app — a VPN caía junto e o bloqueio parava.
+- Agora existem dois canais fixos: **Snoop Blocker VPN** (aviso normal) e **Snoop Blocker VPN (silencioso)** (importância mínima). O sino só troca de canal, sem apagar nada.
+- O aviso da VPN é republicado no canal novo na hora; falhas de notificação viram log e nunca fecham o app.
+- O canal antigo, da 1.0.4, só é removido com a proteção desligada, quando nenhum serviço em primeiro plano depende dele.
+
+### Proteção mais resistente
+
+- Se o sistema recusar a publicação do aviso, o serviço tenta um aviso de reserva antes de desistir, mantendo a VPN de pé.
+- Abrir o app reaplica os canais e limpa o canal antigo, então o sino fica coerente em qualquer atualização.
+
+## Release 1.0.4
+
+- APK assinado: `dist/SnoopBlocker-1.0.4.apk`
+- Tamanho: `1.552.706` bytes (aprox. 1,48 MB)
+- SHA-256: `774530E59C91D6D1C816B30ED1994759000104E9FDE8A86B24D42DA70670BE92`
+- Versão: `1.0.4` (versionCode `12`)
+- Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.4>
 
 ## Novidades da 1.0.4
 

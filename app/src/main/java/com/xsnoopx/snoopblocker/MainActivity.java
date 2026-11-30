@@ -170,6 +170,8 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(refreshTask);
         handler.post(refreshTask);
         refresh();
+        BlockerVpnService.ensureChannels(this);
+        BlockerVpnService.cleanupLegacyChannel(this);
         BlockerVpnService.syncShortcut(this);
         if (pendingUpdateFile != null && UpdateManager.canInstall(this)) {
             File apk = pendingUpdateFile;
@@ -2044,12 +2046,17 @@ public class MainActivity extends Activity {
         }
         boolean silent = !notificationsSilent();
         prefs.edit().putBoolean(BlockerVpnService.KEY_NOTIF_SILENT, silent).apply();
+        BlockerVpnService.ensureChannels(this);
         if (BlockerVpnService.isRunning()) {
-            Intent intent = new Intent(this, BlockerVpnService.class);
-            intent.setAction(BlockerVpnService.ACTION_REFRESH_NOTIFICATION);
-            startService(intent);
+            try {
+                Intent intent = new Intent(this, BlockerVpnService.class);
+                intent.setAction(BlockerVpnService.ACTION_REFRESH_NOTIFICATION);
+                startService(intent);
+            } catch (Exception ignored) {
+                // Nunca deixa o toque no sino derrubar o app; o canal ja esta pronto.
+            }
         } else {
-            BlockerVpnService.applyChannelMode(this, silent);
+            BlockerVpnService.cleanupLegacyChannel(this);
         }
         BlockerVpnService.syncShortcut(this);
         refreshNotifButton();
@@ -2120,7 +2127,7 @@ public class MainActivity extends Activity {
         try {
             Intent intent = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS);
             intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
-            intent.putExtra(Settings.EXTRA_CHANNEL_ID, BlockerVpnService.CHANNEL_ID);
+            intent.putExtra(Settings.EXTRA_CHANNEL_ID, BlockerVpnService.channelIdFor(this));
             startActivity(intent);
             return;
         } catch (Exception ignored) {

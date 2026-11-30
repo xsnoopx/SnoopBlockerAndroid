@@ -62,6 +62,10 @@ public class BlockerVpnService extends VpnService {
     public static final String EXTRA_KEEP_AUTO_START = "keep_auto_start";
     public static final String EXTRA_FROM_BOOT = "from_boot";
     public static final String CHANNEL_ID = "snoop_blocker_vpn";
+    /** Canal do aviso normal (importancia baixa). */
+    public static final String CHANNEL_NORMAL_ID = "snoop_blocker_vpn_normal";
+    /** Canal do aviso silencioso (importancia minima, sem som e sem icone na barra). */
+    public static final String CHANNEL_SILENT_ID = "snoop_blocker_vpn_silent";
     public static final String CHANNEL_SHORTCUT_ID = "snoop_blocker_shortcut";
     private static final int NOTIFICATION_ID = 41;
     public static final int SHORTCUT_NOTIFICATION_ID = 42;
@@ -153,34 +157,71 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void createChannel() {
-        applyChannelMode();
+        ensureChannels(this);
     }
 
     /**
-     * A importância de um canal não pode ser alterada depois de criado, então o canal é
-     * recriado quando o modo silencioso muda. Se o usuário bloqueou o canal nas
-     * configurações do Android, o app não desfaz a escolha dele.
+     * Cria os canais usados pelo aviso da VPN. Nenhum canal e apagado nem recriado
+     * com o servico rodando: apagar um canal em uso por um servico em primeiro plano
+     * lanca SecurityException (Not allowed to delete channel ... with a foreground
+     * service) e derruba o app. A importancia de um canal nao muda depois de criado,
+     * entao o modo silencioso apenas troca de canal.
      */
-    private void applyChannelMode() {
-        applyChannelMode(this, prefs != null && prefs.getBoolean(KEY_NOTIF_SILENT, false));
-    }
-
-    public static void applyChannelMode(Context context, boolean silent) {
-        if (Build.VERSION.SDK_INT < 26 || context == null) return;
+    public static void ensureChannels(Context context) {
+        if (Build.VERSION.SDK_INT < 26 || context == null) {
+            return;
+        }
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null) return;
-        int importance = silent ? NotificationManager.IMPORTANCE_MIN : NotificationManager.IMPORTANCE_LOW;
-        NotificationChannel existing = manager.getNotificationChannel(CHANNEL_ID);
-        if (existing != null) {
-            if (existing.getImportance() == importance) return;
-            if (existing.getImportance() == NotificationManager.IMPORTANCE_NONE) return;
-            manager.deleteNotificationChannel(CHANNEL_ID);
+        if (manager == null) {
+            return;
         }
-        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Snoop Blocker VPN", importance);
-        channel.setDescription("Mantém o bloqueio de DNS ativo.");
+        try {
+            createChannelIfMissing(manager, CHANNEL_NORMAL_ID, "Snoop Blocker VPN",
+                    NotificationManager.IMPORTANCE_LOW);
+            createChannelIfMissing(manager, CHANNEL_SILENT_ID, "Snoop Blocker VPN (silencioso)",
+                    NotificationManager.IMPORTANCE_MIN);
+        } catch (Exception e) {
+            Log.w(TAG, "Nao foi possivel preparar os canais de notificacao", e);
+        }
+    }
+
+    private static void createChannelIfMissing(NotificationManager manager, String id,
+                                               String name, int importance) {
+        if (manager.getNotificationChannel(id) != null) {
+            return;
+        }
+        NotificationChannel channel = new NotificationChannel(id, name, importance);
+        channel.setDescription("Mantem o bloqueio de DNS ativo.");
         channel.setShowBadge(false);
         manager.createNotificationChannel(channel);
+    }
+
+    /** Canal de acordo com o modo silencioso escolhido pelo usuario. */
+    public static String channelIdFor(Context context) {
+        return notificationsSilent(context) ? CHANNEL_SILENT_ID : CHANNEL_NORMAL_ID;
+    }
+
+    /**
+     * Apaga o canal antigo (1.0.0 a 1.0.4). So roda com a VPN parada: com o servico
+     * em primeiro plano a remocao do canal lanca SecurityException.
+     */
+    public static void cleanupLegacyChannel(Context context) {
+        if (context == null || Build.VERSION.SDK_INT < 26 || isRunning()) {
+            return;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return;
+        }
+        try {
+            if (manager.getNotificationChannel(CHANNEL_ID) != null) {
+                manager.deleteNotificationChannel(CHANNEL_ID);
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "Canal antigo mantido: " + e.getMessage());
+        }
     }
 
     @Override
@@ -200,10 +241,11 @@ public class BlockerVpnService extends VpnService {
         }
 
         if (ACTION_REFRESH_NOTIFICATION.equals(action)) {
-            // O modo silencioso mudou; recria o canal e republica o aviso da VPN.
-            applyChannelMode();
+            // O modo silencioso mudou. Os canais ja existem, entao basta republicar o
+            // aviso em primeiro plano no canal novo: nenhum canal e apagado aqui.
+            ensureChannels(this);
             if (running) {
-                updateNotification("Protegido", "VPN local ativa");
+                startInForegroundSafe("Protegido", "VPN local ativa");
                 return START_STICKY;
             }
             syncShortcut(this);
@@ -216,7 +258,7 @@ public class BlockerVpnService extends VpnService {
             // Ligar pelo atalho da barra vale como escolha do usuário: religa também no boot.
             prefs.edit().putBoolean(KEY_AUTO_START, true).apply();
         }
-        startInForeground(buildNotification("Iniciando", "Carregando a lista de domínios..."));
+        startInForegroundSafe("Iniciando", "Carregando a lista de domínios...");
         if (running || starting || (reader != null && reader.isAlive())) return START_STICKY;
 
         lastError = null;
@@ -225,6 +267,7 @@ public class BlockerVpnService extends VpnService {
         new Thread(this::startVpn, "snoop-vpn-start").start();
         return START_STICKY;
     }
+
 
     private void startInForeground(Notification notification) {
         if (notificationManager != null) {
@@ -235,6 +278,37 @@ public class BlockerVpnService extends VpnService {
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
+    }
+
+    /** Republica o aviso em primeiro plano; falha vira log, nunca crash. */
+    private void startInForegroundSafe(String title, String text) {
+        try {
+            startInForeground(buildNotification(title, text));
+        } catch (Exception e) {
+            Log.w(TAG, "Falha ao republicar o aviso da VPN", e);
+            try {
+                startInForeground(fallbackNotification(title, text));
+            } catch (Exception second) {
+                Log.e(TAG, "Aviso da VPN nao pode ser publicado");
+            }
+        }
+    }
+
+    /** Aviso minimo, sem RemoteViews, usado se o aviso normal falhar. */
+    private Notification fallbackNotification(String title, String text) {
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder = new Notification.Builder(this, CHANNEL_NORMAL_ID);
+        } else {
+            builder = new Notification.Builder(this);
+        }
+        return builder
+                .setSmallIcon(R.drawable.ic_stat_shield_check)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .build();
     }
 
     private static final class ServiceInfoCompat {
@@ -841,7 +915,7 @@ public class BlockerVpnService extends VpnService {
 
         Notification.Builder builder;
         if (Build.VERSION.SDK_INT >= 26) {
-            builder = new Notification.Builder(this, CHANNEL_ID);
+            builder = new Notification.Builder(this, channelIdFor(this));
         } else {
             builder = new Notification.Builder(this);
         }
