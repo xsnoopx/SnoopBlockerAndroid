@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -19,6 +20,7 @@ import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.View;
 import android.widget.RemoteViews;
 
 import java.io.BufferedReader;
@@ -50,15 +52,19 @@ public class BlockerVpnService extends VpnService {
     private static final String TAG = "SnoopBlocker";
     public static final String ACTION_START = "com.xsnoopx.snoopblocker.START";
     public static final String ACTION_STOP = "com.xsnoopx.snoopblocker.STOP";
+    public static final String ACTION_REFRESH_NOTIFICATION = "com.xsnoopx.snoopblocker.REFRESH_NOTIFICATION";
     public static final String PREFS_NAME = "snoop_blocker";
+    public static final String KEY_NOTIF_SILENT = "notif_silent";
     public static final String KEY_WHITELIST = "whitelist";
     public static final String KEY_CUSTOM_BLOCKS = "custom_blocks";
     public static final String KEY_APPS = "vpn_apps";
     public static final String KEY_AUTO_START = "auto_start";
     public static final String EXTRA_KEEP_AUTO_START = "keep_auto_start";
     public static final String EXTRA_FROM_BOOT = "from_boot";
-    private static final String CHANNEL_ID = "snoop_blocker_vpn";
+    public static final String CHANNEL_ID = "snoop_blocker_vpn";
+    public static final String CHANNEL_SHORTCUT_ID = "snoop_blocker_shortcut";
     private static final int NOTIFICATION_ID = 41;
+    public static final int SHORTCUT_NOTIFICATION_ID = 42;
     private static final int MAX_HISTORY = 100;
 
     private static volatile boolean running;
@@ -70,6 +76,7 @@ public class BlockerVpnService extends VpnService {
     private static volatile Set<String> selectedApps = Collections.emptySet();
     private static final Object historyLock = new Object();
     private static final LinkedHashMap<String, Integer> blockedHistory = new LinkedHashMap<>();
+    private static final LinkedHashMap<String, Integer> allowedHistory = new LinkedHashMap<>();
 
     private ParcelFileDescriptor tun;
     private FileInputStream input;
@@ -119,6 +126,19 @@ public class BlockerVpnService extends VpnService {
         }
     }
 
+    /** Consultas liberadas nesta sessao; usadas para achar o dominio de um anuncio. */
+    public static Map<String, Integer> allowedHistorySnapshot() {
+        synchronized (historyLock) {
+            return new LinkedHashMap<>(allowedHistory);
+        }
+    }
+
+    public static void clearAllowedHistory() {
+        synchronized (historyLock) {
+            allowedHistory.clear();
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
@@ -133,13 +153,34 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void createChannel() {
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Snoop Blocker VPN", NotificationManager.IMPORTANCE_LOW);
-            channel.setDescription("Mantém o bloqueio de DNS ativo.");
-            channel.setShowBadge(false);
-            notificationManager.createNotificationChannel(channel);
+        applyChannelMode();
+    }
+
+    /**
+     * A importância de um canal não pode ser alterada depois de criado, então o canal é
+     * recriado quando o modo silencioso muda. Se o usuário bloqueou o canal nas
+     * configurações do Android, o app não desfaz a escolha dele.
+     */
+    private void applyChannelMode() {
+        applyChannelMode(this, prefs != null && prefs.getBoolean(KEY_NOTIF_SILENT, false));
+    }
+
+    public static void applyChannelMode(Context context, boolean silent) {
+        if (Build.VERSION.SDK_INT < 26 || context == null) return;
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        int importance = silent ? NotificationManager.IMPORTANCE_MIN : NotificationManager.IMPORTANCE_LOW;
+        NotificationChannel existing = manager.getNotificationChannel(CHANNEL_ID);
+        if (existing != null) {
+            if (existing.getImportance() == importance) return;
+            if (existing.getImportance() == NotificationManager.IMPORTANCE_NONE) return;
+            manager.deleteNotificationChannel(CHANNEL_ID);
         }
+        NotificationChannel channel = new NotificationChannel(CHANNEL_ID, "Snoop Blocker VPN", importance);
+        channel.setDescription("Mantém o bloqueio de DNS ativo.");
+        channel.setShowBadge(false);
+        manager.createNotificationChannel(channel);
     }
 
     @Override
@@ -153,11 +194,28 @@ public class BlockerVpnService extends VpnService {
             if (!keepAutoStart && prefs != null) {
                 prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
             }
+            syncShortcut(this);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        if (ACTION_REFRESH_NOTIFICATION.equals(action)) {
+            // O modo silencioso mudou; recria o canal e republica o aviso da VPN.
+            applyChannelMode();
+            if (running) {
+                updateNotification("Protegido", "VPN local ativa");
+                return START_STICKY;
+            }
+            syncShortcut(this);
             stopSelf();
             return START_NOT_STICKY;
         }
 
         startFromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
+        if (!startFromBoot && prefs != null) {
+            // Ligar pelo atalho da barra vale como escolha do usuário: religa também no boot.
+            prefs.edit().putBoolean(KEY_AUTO_START, true).apply();
+        }
         startInForeground(buildNotification("Iniciando", "Carregando a lista de domínios..."));
         if (running || starting || (reader != null && reader.isAlive())) return START_STICKY;
 
@@ -169,6 +227,9 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void startInForeground(Notification notification) {
+        if (notificationManager != null) {
+            notificationManager.cancel(SHORTCUT_NOTIFICATION_ID);
+        }
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfoCompat.SPECIAL_USE);
         } else {
@@ -255,6 +316,7 @@ public class BlockerVpnService extends VpnService {
                         buildNotification("Falha ao iniciar", lastError));
             }
             stopForeground(STOP_FOREGROUND_REMOVE);
+            postShortcutAttention(this);
             stopSelf();
         } finally {
             starting = false;
@@ -435,6 +497,7 @@ public class BlockerVpnService extends VpnService {
             answer = errorResponse(dns, query, 3);
             maybeUpdateNotification();
         } else {
+            recordAllowed(query.name);
             answer = forwardQuery(dns);
             if (answer == null) answer = errorResponse(dns, query, 2);
         }
@@ -561,12 +624,23 @@ public class BlockerVpnService extends VpnService {
     }
 
     private static void recordBlocked(String host) {
+        recordDns(host, blockedHistory);
+    }
+
+    private static void recordAllowed(String host) {
+        if (host == null || host.indexOf('.') < 0) return;
+        if (host.endsWith(".arpa") || host.endsWith(".local")
+                || host.endsWith(".lan") || host.endsWith(".home.arpa")) return;
+        recordDns(host, allowedHistory);
+    }
+
+    private static void recordDns(String host, LinkedHashMap<String, Integer> history) {
         if (host == null || host.isEmpty()) return;
         synchronized (historyLock) {
-            Integer previous = blockedHistory.remove(host);
-            blockedHistory.put(host, previous == null ? 1 : previous + 1);
-            while (blockedHistory.size() > MAX_HISTORY) {
-                Iterator<String> iterator = blockedHistory.keySet().iterator();
+            Integer previous = history.remove(host);
+            history.put(host, previous == null ? 1 : previous + 1);
+            while (history.size() > MAX_HISTORY) {
+                Iterator<String> iterator = history.keySet().iterator();
                 if (!iterator.hasNext()) break;
                 iterator.next();
                 iterator.remove();
@@ -786,6 +860,106 @@ public class BlockerVpnService extends VpnService {
                 .build();
     }
 
+    /** Mantém o atalho fixo da barra coerente com o estado da proteção. */
+    public static void syncShortcut(Context context) {
+        if (context == null) return;
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) return;
+        boolean visible = !isRunning() && !notificationsSilent(context) && shortcutAllowed(manager);
+        if (!visible) {
+            manager.cancel(SHORTCUT_NOTIFICATION_ID);
+            return;
+        }
+        manager.notify(SHORTCUT_NOTIFICATION_ID, buildShortcut(context, "Toque para ativar", false));
+    }
+
+    /** Atalho em modo de aviso: o toque abre o app para o usuário resolver o problema. */
+    public static void postShortcutAttention(Context context) {
+        if (context == null) return;
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null || notificationsSilent(context) || !shortcutAllowed(manager)) return;
+        manager.notify(SHORTCUT_NOTIFICATION_ID,
+                buildShortcut(context, "Toque para abrir o app", true));
+    }
+
+    public static boolean notificationsSilent(Context context) {
+        if (context == null) return false;
+        SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        return prefs.getBoolean(KEY_NOTIF_SILENT, false);
+    }
+
+    private static boolean shortcutAllowed(NotificationManager manager) {
+        if (!manager.areNotificationsEnabled()) return false;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = manager.getNotificationChannel(CHANNEL_SHORTCUT_ID);
+            if (channel != null && channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void createShortcutChannel(NotificationManager manager) {
+        if (Build.VERSION.SDK_INT < 26 || manager == null) return;
+        if (manager.getNotificationChannel(CHANNEL_SHORTCUT_ID) != null) return;
+        NotificationChannel channel = new NotificationChannel(CHANNEL_SHORTCUT_ID,
+                "Atalho da proteção", NotificationManager.IMPORTANCE_LOW);
+        channel.setDescription("Atalho fixo para ligar a proteção sem abrir o app.");
+        channel.setShowBadge(false);
+        manager.createNotificationChannel(channel);
+    }
+
+    private static Notification buildShortcut(Context context, String detail, boolean openApp) {
+        createShortcutChannel((NotificationManager)
+                context.getSystemService(Context.NOTIFICATION_SERVICE));
+
+        Intent startIntent = new Intent(context, BlockerVpnService.class);
+        startIntent.setAction(ACTION_START);
+        PendingIntent start = PendingIntent.getForegroundService(context, 5, startIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent openIntent = new Intent(context, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent open = PendingIntent.getActivity(context, 6, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        RemoteViews compact = new RemoteViews(
+                context.getPackageName(), R.layout.notification_shortcut_compact);
+        RemoteViews expanded = new RemoteViews(
+                context.getPackageName(), R.layout.notification_shortcut);
+        for (RemoteViews views : new RemoteViews[] {compact, expanded}) {
+            views.setTextViewText(R.id.shortcut_detail, detail);
+            views.setViewVisibility(R.id.shortcut_action, openApp ? View.GONE : View.VISIBLE);
+            views.setOnClickPendingIntent(R.id.shortcut_root, openApp ? open : start);
+            views.setOnClickPendingIntent(R.id.shortcut_action, start);
+        }
+        expanded.setTextViewText(R.id.shortcut_hint,
+                openApp ? "toque para abrir o app" : "toque para ligar a proteção");
+
+        Notification.Builder builder;
+        if (Build.VERSION.SDK_INT >= 26) {
+            builder = new Notification.Builder(context, CHANNEL_SHORTCUT_ID);
+        } else {
+            builder = new Notification.Builder(context);
+        }
+        return builder
+                .setSmallIcon(R.drawable.ic_stat_shield)
+                .setColor(Color.parseColor("#BB8CFF"))
+                .setContentTitle("Proteção desativada")
+                .setContentText(detail)
+                .setCustomContentView(compact)
+                .setCustomBigContentView(expanded)
+                .setContentIntent(openApp ? open : start)
+                .setOngoing(!openApp)
+                .setAutoCancel(openApp)
+                .setOnlyAlertOnce(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_STATUS)
+                .build();
+    }
+
     private static int notificationDetailColor(String title) {
         if (title.startsWith("Falha")) return Color.parseColor("#FFB3BE");
         if (title.startsWith("Iniciando")) return Color.parseColor("#E4C08A");
@@ -833,6 +1007,7 @@ public class BlockerVpnService extends VpnService {
             prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
         }
         stopVpn();
+        syncShortcut(this);
         stopSelf();
         super.onRevoke();
     }

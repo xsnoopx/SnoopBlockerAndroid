@@ -2,6 +2,7 @@ package com.xsnoopx.snoopblocker;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -26,8 +27,10 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.SpannableString;
 import android.text.Spanned;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.text.style.StyleSpan;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
@@ -103,8 +106,14 @@ public class MainActivity extends Activity {
     private TextView appsSummary;
     private TextView historyTitle;
     private LinearLayout historyList;
+    private TextView historyBlockedTab;
+    private TextView historyAllowedTab;
+    private boolean historyFilterAllowed = true;
     private String historySignature = "";
     private View statusDot;
+    private FrameLayout notifButton;
+    private View notifPlate;
+    private ImageView notifIcon;
     private SharedPreferences prefs;
     private boolean pendingStart;
     private boolean restartingVpn;
@@ -161,6 +170,7 @@ public class MainActivity extends Activity {
         handler.removeCallbacks(refreshTask);
         handler.post(refreshTask);
         refresh();
+        BlockerVpnService.syncShortcut(this);
         if (pendingUpdateFile != null && UpdateManager.canInstall(this)) {
             File apk = pendingUpdateFile;
             pendingUpdateFile = null;
@@ -482,10 +492,39 @@ public class MainActivity extends Activity {
         titleBox.setOrientation(LinearLayout.VERTICAL);
         header.addView(titleBox, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView title = text("Snoop Blocker", 25, TEXT, true);
+        title.setSingleLine(true);
+        title.setAutoSizeTextTypeUniformWithConfiguration(17, 25, 1, TypedValue.COMPLEX_UNIT_SP);
         titleBox.addView(title);
         TextView subtitle = text("Bloqueio por VPN local  •  sem root", 12, MUTED, false);
+        subtitle.setSingleLine(true);
+        subtitle.setEllipsize(TextUtils.TruncateAt.END);
+        subtitle.setAutoSizeTextTypeUniformWithConfiguration(9, 12, 1, TypedValue.COMPLEX_UNIT_SP);
         subtitle.setPadding(0, dp(4), 0, 0);
         titleBox.addView(subtitle);
+
+        notifButton = new FrameLayout(this);
+        LinearLayout.LayoutParams notifParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        notifParams.setMargins(dp(8), 0, 0, 0);
+        header.addView(notifButton, notifParams);
+
+        notifPlate = new View(this);
+        notifButton.addView(notifPlate, new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER));
+
+        notifIcon = new ImageView(this);
+        notifIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        notifButton.addView(notifIcon, new FrameLayout.LayoutParams(dp(23), dp(23), Gravity.CENTER));
+
+        notifButton.setClickable(true);
+        notifButton.setFocusable(true);
+        notifButton.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            toggleNotificationSilence();
+        });
+        notifButton.setOnLongClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            openNotificationSettings();
+            return true;
+        });
 
         LinearLayout statusCard = card(CARD);
         LinearLayout.LayoutParams statusParams = matchWrap();
@@ -631,7 +670,7 @@ public class MainActivity extends Activity {
         infoTitle.setLetterSpacing(0.14f);
         infoCard.addView(infoTitle);
         TextView infoBody = text(
-                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.\n\nAnúncio dentro de app: se ele já estava carregado antes de ligar a proteção, force a parada do app e abra de novo; o DNS só bloqueia consultas novas.\n\nSe ainda aparecer anúncio no Chrome, desligue o DNS seguro dele: Configurações do Chrome > Privacidade e segurança > Usar DNS seguro.",
+                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.\n\nAnúncio dentro de app: se ele já estava carregado antes de ligar a proteção, force a parada do app e abra de novo; o DNS só bloqueia consultas novas.\n\nSe o anúncio continuar, abra ÚLTIMAS CONSULTAS > Liberadas e toque em Bloquear no domínio que o app consultou ao exibir o anúncio.\n\nSe ainda aparecer anúncio no Chrome, desligue o DNS seguro dele: Configurações do Chrome > Privacidade e segurança > Usar DNS seguro.",
                 13, TEXT, false);
         infoBody.setPadding(0, dp(7), 0, 0);
         infoBody.setLineSpacing(dp(3), 1f);
@@ -1151,7 +1190,7 @@ public class MainActivity extends Activity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         historyCard.addView(header, matchWrap());
 
-        historyTitle = text("HISTÓRICO RECENTE", 10, ACCENT, true);
+        historyTitle = text("ÚLTIMAS CONSULTAS", 10, ACCENT, true);
         historyTitle.setLetterSpacing(0.14f);
         header.addView(historyTitle, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -1161,16 +1200,29 @@ public class MainActivity extends Activity {
         clear.setPadding(dp(12), dp(2), 0, dp(2));
         clear.setOnClickListener(v -> {
             BlockerVpnService.clearBlockedHistory();
+            BlockerVpnService.clearAllowedHistory();
             historySignature = "";
             renderHistory();
             Toast.makeText(this, "Histórico limpo.", Toast.LENGTH_SHORT).show();
         });
         header.addView(clear);
 
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        tabs.setPadding(0, dp(10), 0, 0);
+        historyBlockedTab = historyTab("Bloqueadas", false);
+        historyAllowedTab = historyTab("Liberadas", true);
+        LinearLayout.LayoutParams tabParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tabParams.setMargins(0, 0, dp(8), 0);
+        tabs.addView(historyBlockedTab, tabParams);
+        tabs.addView(historyAllowedTab);
+        historyCard.addView(tabs, matchWrap());
+
         TextView description = text(
-                "Últimos domínios bloqueados nesta sessão. Fica só na memória do aparelho.",
+                "Na aba Liberadas, toque em Bloquear no domínio do anúncio. Fica só na memória do aparelho.",
                 12, MUTED, false);
-        description.setPadding(0, dp(6), 0, 0);
+        description.setPadding(0, dp(8), 0, 0);
         description.setLineSpacing(dp(2), 1f);
         historyCard.addView(description);
 
@@ -1178,23 +1230,63 @@ public class MainActivity extends Activity {
         historyList.setOrientation(LinearLayout.VERTICAL);
         historyList.setPadding(0, dp(6), 0, 0);
         historyCard.addView(historyList, matchWrap());
+        refreshHistoryTabs();
         renderHistory();
+    }
+
+    private TextView historyTab(String label, boolean allowed) {
+        TextView tab = text(label, 12, MUTED, true);
+        tab.setGravity(Gravity.CENTER);
+        tab.setPadding(dp(16), dp(8), dp(16), dp(8));
+        tab.setOnClickListener(v -> {
+            if (historyFilterAllowed == allowed) return;
+            historyFilterAllowed = allowed;
+            historySignature = "";
+            refreshHistoryTabs();
+            renderHistory();
+        });
+        return tab;
+    }
+
+    private void refreshHistoryTabs() {
+        if (historyBlockedTab != null) styleHistoryTab(historyBlockedTab, !historyFilterAllowed);
+        if (historyAllowedTab != null) styleHistoryTab(historyAllowedTab, historyFilterAllowed);
+    }
+
+    private void styleHistoryTab(TextView tab, boolean selected) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setCornerRadius(dp(20));
+        if (selected) {
+            shape.setColor(Color.parseColor("#2DB57BFF"));
+            shape.setStroke(dp(1), Color.parseColor("#8CB57BFF"));
+            tab.setTextColor(ACCENT);
+        } else {
+            shape.setColor(Color.parseColor("#0AFFFFFF"));
+            shape.setStroke(dp(1), Color.parseColor("#1FFFFFFF"));
+            tab.setTextColor(MUTED);
+        }
+        tab.setBackground(shape);
     }
 
     private void renderHistory() {
         if (historyList == null) return;
-        Map<String, Integer> history = BlockerVpnService.blockedHistorySnapshot();
-        String signature = history.toString();
+        Map<String, Integer> history = historyFilterAllowed
+                ? BlockerVpnService.allowedHistorySnapshot()
+                : BlockerVpnService.blockedHistorySnapshot();
+        String signature = historyFilterAllowed + "|" + history;
         if (signature.equals(historySignature)) return;
         historySignature = signature;
 
         historyTitle.setText(history.isEmpty()
-                ? "HISTÓRICO RECENTE"
-                : "HISTÓRICO RECENTE (" + history.size() + ")");
+                ? "ÚLTIMAS CONSULTAS"
+                : "ÚLTIMAS CONSULTAS (" + history.size() + ")");
+        refreshHistoryTabs();
         historyList.removeAllViews();
 
         if (history.isEmpty()) {
-            TextView empty = text("Nenhum domínio bloqueado ainda.", 12, MUTED, false);
+            TextView empty = text(historyFilterAllowed
+                    ? "Nenhuma consulta liberada ainda. Use o aparelho com a proteção ligada."
+                    : "Nenhum domínio bloqueado ainda.", 12, MUTED, false);
             empty.setPadding(0, dp(8), 0, 0);
             historyList.addView(empty);
             return;
@@ -1215,6 +1307,15 @@ public class MainActivity extends Activity {
             row.addView(name, new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+            if (historyFilterAllowed) {
+                String host = entry.getKey();
+                TextView block = text("Bloquear", 12, ACCENT, true);
+                block.setPaintFlags(block.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+                block.setPadding(dp(10), dp(3), dp(10), dp(3));
+                block.setOnClickListener(v -> confirmBlockDomain(host));
+                row.addView(block);
+            }
+
             TextView count = text(entry.getValue() + "x", 12, MUTED, true);
             count.setPadding(dp(8), dp(3), 0, dp(3));
             row.addView(count);
@@ -1225,6 +1326,63 @@ public class MainActivity extends Activity {
             more.setPadding(0, dp(6), 0, 0);
             historyList.addView(more);
         }
+    }
+
+    private void confirmBlockDomain(String host) {
+        if (isCoveredBy(loadWhitelist(), host)) {
+            Toast.makeText(this, "Esse domínio está nas exceções. Remova a exceção primeiro.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String parent = parentDomain(host);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("Bloquear este domínio?")
+                .setMessage(host + "\n\nBloquear o host exato é o mais seguro. "
+                        + "Se o anúncio continuar, bloqueie também o domínio pai, "
+                        + "sabendo que ele pode servir outros serviços do mesmo site.")
+                .setNegativeButton("Cancelar", null)
+                .setPositiveButton("Bloquear host", (dialog, which) -> blockDomain(host));
+        if (parent != null) {
+            builder.setNeutralButton("Pai: " + parent, (dialog, which) -> blockDomain(parent));
+        }
+        builder.show();
+    }
+
+    private void blockDomain(String domain) {
+        Set<String> domains = loadCustomBlocks();
+        if (!domains.add(domain)) {
+            Toast.makeText(this, "Já está bloqueado: " + domain, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveCustomBlocks(domains);
+        historySignature = "";
+        renderHistory();
+        Toast.makeText(this, "Bloqueado: " + domain, Toast.LENGTH_SHORT).show();
+    }
+
+    private String parentDomain(String host) {
+        if (host == null) return null;
+        String[] labels = host.split("\\.");
+        if (labels.length < 3) return null;
+        String lastTwo = labels[labels.length - 2] + "." + labels[labels.length - 1];
+        int keep = SECOND_LEVEL.contains(lastTwo) ? 3 : 2;
+        if (labels.length <= keep) return null;
+        StringBuilder parent = new StringBuilder();
+        for (int i = labels.length - keep; i < labels.length; i++) {
+            if (parent.length() > 0) parent.append('.');
+            parent.append(labels[i]);
+        }
+        return parent.toString();
+    }
+
+    private static final Set<String> SECOND_LEVEL = buildSecondLevel();
+
+    private static Set<String> buildSecondLevel() {
+        Set<String> suffixes = new HashSet<>();
+        String[] values = {"com.br", "net.br", "org.br", "co.uk", "org.uk", "com.au",
+                "co.jp", "com.mx", "com.ar", "co.in", "com.pt"};
+        for (String value : values) suffixes.add(value);
+        return suffixes;
     }
 
     private Set<String> loadWhitelist() {
@@ -1879,6 +2037,105 @@ public class MainActivity extends Activity {
         powerButton.setContentDescription(label);
     }
 
+    private void toggleNotificationSilence() {
+        if (!notificationsAllowed()) {
+            showNotificationsBlockedDialog();
+            return;
+        }
+        boolean silent = !notificationsSilent();
+        prefs.edit().putBoolean(BlockerVpnService.KEY_NOTIF_SILENT, silent).apply();
+        if (BlockerVpnService.isRunning()) {
+            Intent intent = new Intent(this, BlockerVpnService.class);
+            intent.setAction(BlockerVpnService.ACTION_REFRESH_NOTIFICATION);
+            startService(intent);
+        } else {
+            BlockerVpnService.applyChannelMode(this, silent);
+        }
+        BlockerVpnService.syncShortcut(this);
+        refreshNotifButton();
+        Toast.makeText(this, silent
+                ? "Notificação da VPN silenciada"
+                : "Notificação da VPN ativada", Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean notificationsSilent() {
+        return prefs != null && prefs.getBoolean(BlockerVpnService.KEY_NOTIF_SILENT, false);
+    }
+
+    private boolean notificationsAllowed() {
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            return manager == null || manager.areNotificationsEnabled();
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    private void refreshNotifButton() {
+        if (notifButton == null || notifIcon == null || notifPlate == null) return;
+        boolean allowed = notificationsAllowed();
+        boolean silent = notificationsSilent();
+        int color;
+        int iconRes;
+        String description;
+        if (!allowed) {
+            color = RED;
+            iconRes = R.drawable.ic_notif_bell_off;
+            description = "Notificações bloqueadas no Android. Toque para abrir as configurações.";
+        } else if (silent) {
+            color = MUTED;
+            iconRes = R.drawable.ic_notif_bell_off;
+            description = "Notificação da VPN silenciada. Toque para ativar.";
+        } else {
+            color = ACCENT;
+            iconRes = R.drawable.ic_notif_bell;
+            description = "Notificação da VPN ativa. Toque para silenciar. Toque longo abre as configurações.";
+        }
+        notifIcon.setImageResource(iconRes);
+        notifIcon.setColorFilter(color);
+        notifPlate.setBackground(notifPlateBackground(color, allowed && !silent));
+        notifButton.setContentDescription(description);
+    }
+
+    private GradientDrawable notifPlateBackground(int color, boolean active) {
+        GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.OVAL);
+        background.setColor(withAlpha(color, active ? 32 : 16));
+        background.setStroke(dp(1), withAlpha(color, active ? 96 : 44));
+        return background;
+    }
+
+    private void showNotificationsBlockedDialog() {
+        if (isFinishing() || isDestroyed()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Notificações bloqueadas")
+                .setMessage("O Android está bloqueando as notificações do Snoop Blocker. "
+                        + "Libere o app nas configurações de notificação para poder silenciar ou reativar o aviso da VPN.")
+                .setPositiveButton("Abrir configurações", (dialog, which) -> openNotificationSettings())
+                .setNegativeButton("Agora não", null)
+                .show();
+    }
+
+    private void openNotificationSettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS);
+            intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            intent.putExtra(Settings.EXTRA_CHANNEL_ID, BlockerVpnService.CHANNEL_ID);
+            startActivity(intent);
+            return;
+        } catch (Exception ignored) {
+            // Canal indisponível em algumas ROMs; cai para as configurações do app.
+        }
+        try {
+            Intent intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+            intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+            startActivity(intent);
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Não foi possível abrir as configurações de notificação.",
+                    Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private GradientDrawable powerRingBackground(int color, boolean active) {
         GradientDrawable background = new GradientDrawable();
         background.setShape(GradientDrawable.OVAL);
@@ -1990,6 +2247,7 @@ public class MainActivity extends Activity {
             statusDetail.setText("Ative o bloqueio para o Android pedir autorização da VPN.");
         }
         refreshPowerButton();
+        refreshNotifButton();
         if (blockedValue != null) {
             blockedValue.setText(NumberFormat.getIntegerInstance(new Locale("pt", "BR"))
                     .format(BlockerVpnService.blockedCount()));

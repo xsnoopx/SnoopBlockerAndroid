@@ -21,7 +21,11 @@ public class BootReceiver extends BroadcastReceiver {
 
         SharedPreferences prefs = context.getSharedPreferences(
                 BlockerVpnService.PREFS_NAME, Context.MODE_PRIVATE);
-        if (!prefs.getBoolean(BlockerVpnService.KEY_AUTO_START, false)) return;
+        if (!prefs.getBoolean(BlockerVpnService.KEY_AUTO_START, false)) {
+            // Sem VPN no boot, o atalho fixo continua na barra para religar depois.
+            BlockerVpnService.syncShortcut(context);
+            return;
+        }
 
         Intent service = new Intent(context, BlockerVpnService.class);
         service.setAction(BlockerVpnService.ACTION_START);

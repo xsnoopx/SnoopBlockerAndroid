@@ -2,6 +2,40 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
+## Release 1.0.4
+
+- APK assinado: `dist/SnoopBlocker-1.0.4.apk`
+- Tamanho: `1.552.706` bytes (aprox. 1,48 MB)
+- SHA-256: `774530E59C91D6D1C816B30ED1994759000104E9FDE8A86B24D42DA70670BE92`
+- Pacote: `com.xsnoopx.snoopblocker`
+- Versão: `1.0.4` (versionCode `12`)
+- Android mínimo: 8.0 (API 26)
+- Alvo: Android 15 (API 35)
+- Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
+- SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
+
+Página do app: <https://snoop-apps.pages.dev/#apps>  
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.4>
+
+## Novidades da 1.0.4
+
+### Sino para ligar e desligar notificações
+
+- No canto superior direito da tela inicial há um sino: sino normal significa notificações ligadas, sino riscado significa notificações desligadas.
+- Com o sino riscado, a notificação da proteção não fica na gaveta e o canal da VPN é rebaixado para o mínimo; o toque alterna na hora, sem abrir configurações.
+
+### Atalho fixo na gaveta
+
+- Enquanto a proteção está desligada, a gaveta mantém uma notificação-atualização discreta com o botão para religar a proteção sem abrir o app.
+- Quando você desativa as notificações pelo sino, esse atalho também desaparece da gaveta.
+
+### Bloquear domínio pelo histórico
+
+- O card **Últimas consultas** ganhou duas abas: **Bloqueadas** e **Liberadas**.
+- Na aba **Liberadas**, cada domínio consultado tem o atalho **Bloquear**, que abre a confirmação com a opção de bloquear apenas o domínio ou também o domínio pai.
+- O domínio confirmado entra em **Bloqueios personalizados** e passa a valer para os subdomínios.
+- Domínios de rede reversa (`.arpa`) e locais (`.local`, `.lan`) são ignorados no histórico para não poluir a lista.
+
 ## Release 1.0.3
 
 - APK assinado: `dist/SnoopBlocker-1.0.3.apk`
@@ -137,10 +171,10 @@ Para publicar uma versão nova, gere o APK com `versionCode` maior, suba o arqui
 Requisitos: JDK 17+ e Android SDK 35. Nesta máquina:
 
 ```powershell
-$env:JAVA_HOME = "E:\tools\jdk-21"
-$env:ANDROID_HOME = "E:\tools\android-sdk"
-$env:ANDROID_SDK_ROOT = "E:\tools\android-sdk"
-cd "E:\Projects\SnoopBlockerAndroid"
+$env:JAVA_HOME = "E:\Programas\tools\jdk-21"
+$env:ANDROID_HOME = "E:\Programas\tools\android-sdk"
+$env:ANDROID_SDK_ROOT = "E:\Programas\tools\android-sdk"
+cd "E:\Programas\Projects\SnoopBlockerAndroid"
 .\gradlew.bat :app:assembleRelease --no-daemon
 ```
 
