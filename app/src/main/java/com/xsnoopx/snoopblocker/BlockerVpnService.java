@@ -19,6 +19,7 @@ import android.net.VpnService;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.system.OsConstants;
 import android.util.Log;
 import android.view.View;
 import android.widget.RemoteViews;
@@ -31,7 +32,10 @@ import java.io.InputStreamReader;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
+import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.StandardProtocolFamily;
+import java.nio.channels.DatagramChannel;
 import java.nio.charset.StandardCharsets;
 import java.text.NumberFormat;
 import java.util.ArrayList;
@@ -70,6 +74,11 @@ public class BlockerVpnService extends VpnService {
     private static final int NOTIFICATION_ID = 41;
     public static final int SHORTCUT_NOTIFICATION_ID = 42;
     private static final int MAX_HISTORY = 100;
+    private static final long UPSTREAM_FAILURE_BACKOFF_MS = 30000;
+    private static final String[] FALLBACK_DNS_V4 = {"1.1.1.1", "8.8.8.8"};
+    private static final String[] FALLBACK_DNS_V6 = {
+        "2606:4700:4700::1111", "2001:4860:4860::8888"
+    };
 
     private static volatile boolean running;
     private static final AtomicLong blockedQueries = new AtomicLong();
@@ -96,6 +105,9 @@ public class BlockerVpnService extends VpnService {
     private HashSet<String> blockedDomains;
     private volatile DnsUpstream upstreamDns;
     private volatile List<DnsUpstream> upstreamCandidates = Collections.emptyList();
+    private volatile long lastUpstreamRefresh;
+    private volatile DnsUpstream failedUpstream;
+    private volatile long failedUpstreamAt;
     private ConnectivityManager connectivityManager;
     private ConnectivityManager.NetworkCallback networkCallback;
     private NotificationManager notificationManager;
@@ -343,17 +355,32 @@ public class BlockerVpnService extends VpnService {
 
             upstreamDns = chooseUpstreamDns();
             upstreamLabel = labelFor(upstreamDns);
-            int attempts = startFromBoot ? 30 : 1;
-            for (int attempt = 0; attempt < attempts && !stopping; attempt++) {
-                Intent prepare = VpnService.prepare(this);
-                if (prepare != null) {
-                    Log.w(TAG, "VPN aguardando autorização do usuário");
-                }
-                Builder builder = new Builder();
+            Intent prepare = VpnService.prepare(this);
+ if (prepare != null) {
+ Log.w(TAG, "VPN precisa de autorização do usuário");
+ lastError = "Toque no aviso para autorizar a VPN.";
+ // Mantem o aviso em primeiro plano, mas sem tentar establish() em loop:
+ // cada tentativa acordava o aparelho a cada 10 s e esquentava a bateria.
+ prefs.edit().putBoolean("running", true).apply();
+ if (notificationManager != null) {
+ notificationManager.notify(NOTIFICATION_ID,
+ buildNotification("Reative a proteção", lastError));
+ }
+ return;
+ }
+
+ int attempts = startFromBoot ? 3 : 1;
+ for (int attempt = 0; attempt < attempts && !stopping; attempt++) {
+ Builder builder = new Builder();
                 builder.setSession("Snoop Blocker");
                 builder.addAddress("10.111.222.2", 32);
                 builder.addDnsServer("10.111.222.1");
                 builder.addRoute("10.111.222.1", 32);
+ // A VPN e so de DNS e nao tem endereco IPv6. Sem allowFamily o Android
+ // bloqueia todo o IPv6 dos apps, o que derruba os dados moveis de operadoras
+ // que usam IPv6/464XLAT (Vivo, por exemplo). O IPv6 nao-DNS segue pela rede
+ // de baixo normalmente.
+ builder.allowFamily(OsConstants.AF_INET6);
                 builder.setMtu(1500);
                 builder.setBlocking(true);
 
@@ -373,9 +400,9 @@ public class BlockerVpnService extends VpnService {
                 tun = builder.establish();
                 if (tun != null) break;
                 if (attempt < attempts - 1) {
-                    Log.w(TAG, "VPN ainda não autorizada; nova tentativa em 10s");
+                    Log.w(TAG, "VPN ainda não autorizada; nova tentativa em 2s");
                     try {
-                        Thread.sleep(10000);
+                        Thread.sleep(2000);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         break;
@@ -440,18 +467,20 @@ public class BlockerVpnService extends VpnService {
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
-                refreshUpstreamDns();
+                refreshUpstreamDns(true);
             }
 
             @Override
             public void onLost(Network network) {
-                refreshUpstreamDns();
+                refreshUpstreamDns(true);
             }
 
             @Override
             public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
-                refreshUpstreamDns();
-            }
+ // Mudancas de capacidade podem chegar em rajada; coalescer evita
+ // recalcular a rede varias vezes por segundo.
+ refreshUpstreamDns(false);
+ }
         };
         try {
             NetworkRequest request = new NetworkRequest.Builder()
@@ -473,8 +502,12 @@ public class BlockerVpnService extends VpnService {
         networkCallback = null;
     }
 
-    private void refreshUpstreamDns() {
+       private void refreshUpstreamDns(boolean force) {
         if (stopping) return;
+        long now = SystemClock.elapsedRealtime();
+        if (!force && now - lastUpstreamRefresh < 800) return;
+        if (force && now - lastUpstreamRefresh < 150) return;
+        lastUpstreamRefresh = now;
         DnsUpstream dns = chooseUpstreamDns();
         upstreamLabel = labelFor(dns);
         if (dns != null) {
@@ -484,43 +517,112 @@ public class BlockerVpnService extends VpnService {
 
     private DnsUpstream chooseUpstreamDns() {
         List<DnsUpstream> candidates = new ArrayList<>();
-        if (connectivityManager != null) {
-            for (Network network : connectivityManager.getAllNetworks()) {
-                NetworkCapabilities capabilities = connectivityManager.getNetworkCapabilities(network);
-                if (capabilities == null
-                        || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                    continue;
-                }
-                boolean wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
-                boolean cellular = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
-                boolean hasInternet = capabilities.hasCapability(
-                        NetworkCapabilities.NET_CAPABILITY_INTERNET);
-                // Uma Wi-Fi com portal pode ainda não estar validada, mas o DNS dela é
-                // justamente o que resolve a página do portal. Por isso Wi-Fi entra mesmo
-                // sem NET_CAPABILITY_INTERNET; celular só entra se tiver internet.
-                if (!wifi && !hasInternet) continue;
-                LinkProperties properties = connectivityManager.getLinkProperties(network);
-                if (properties == null) continue;
+        ConnectivityManager manager = connectivityManager;
+        if (manager == null) {
+            upstreamCandidates = Collections.emptyList();
+            upstreamDns = null;
+            return null;
+        }
+
+        Network active = manager.getActiveNetwork();
+        NetworkCapabilities activeCapabilities = active == null ? null
+                : manager.getNetworkCapabilities(active);
+        if (activeCapabilities != null
+                && activeCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            active = null;
+        }
+
+        List<Network> networks = new ArrayList<>();
+        Set<Network> seen = new HashSet<>();
+        if (active != null) {
+            networks.add(active);
+            seen.add(active);
+        }
+        for (Network network : manager.getAllNetworks()) {
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+            if (capabilities == null
+                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                continue;
+            }
+            if (seen.add(network)) networks.add(network);
+        }
+
+        for (Network network : networks) {
+            NetworkCapabilities capabilities = manager.getNetworkCapabilities(network);
+            if (capabilities == null
+                    || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                continue;
+            }
+            boolean wifi = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+            boolean cellular = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+            boolean hasInternet = capabilities.hasCapability(
+                    NetworkCapabilities.NET_CAPABILITY_INTERNET);
+            if (!wifi && !hasInternet) continue;
+
+            int score = (network.equals(active) ? 1000 : 0)
+                    + (capabilities.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? 100 : 0)
+                    + (wifi ? 5 : 0)
+                    + (cellular ? 4 : 0);
+            LinkProperties properties = manager.getLinkProperties(network);
+            if (properties != null) {
                 for (InetAddress address : properties.getDnsServers()) {
-                    if (!(address instanceof Inet4Address)
-                            || address.isAnyLocalAddress()
-                            || address.isLoopbackAddress()) {
-                        continue;
-                    }
-                    int score = (wifi ? 8 : 0)
-                            + (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ? 4 : 0)
-                            + (cellular ? 1 : 0);
-                    candidates.add(new DnsUpstream(network, address, score));
+                    if (!isUsableDnsAddress(address)) continue;
+                    addUpstreamCandidate(candidates, network, address, score + 10);
                 }
             }
+            if (hasInternet) {
+                addFallbackUpstreams(candidates, network, score - 100);
+            }
         }
+
         candidates.sort((a, b) -> Integer.compare(b.score, a.score));
         upstreamCandidates = Collections.unmodifiableList(candidates);
         upstreamDns = candidates.isEmpty() ? null : candidates.get(0);
+        failedUpstream = null;
+        lastUpstreamRefresh = SystemClock.elapsedRealtime();
         return upstreamDns;
     }
 
-    private static String labelFor(DnsUpstream dns) {
+    private static void addUpstreamCandidate(List<DnsUpstream> candidates,
+            Network network, InetAddress address, int score) {
+        for (DnsUpstream existing : candidates) {
+            if (existing.network.equals(network) && existing.dns.equals(address)) {
+                return;
+            }
+        }
+        candidates.add(new DnsUpstream(network, address, score));
+    }
+
+    private static void addFallbackUpstreams(List<DnsUpstream> candidates,
+            Network network, int score) {
+        for (String value : FALLBACK_DNS_V4) {
+            addFallbackUpstream(candidates, network, value, score);
+        }
+        for (String value : FALLBACK_DNS_V6) {
+            addFallbackUpstream(candidates, network, value, score);
+        }
+    }
+
+    private static void addFallbackUpstream(List<DnsUpstream> candidates,
+            Network network, String value, int score) {
+        try {
+            addUpstreamCandidate(candidates, network, InetAddress.getByName(value), score);
+        } catch (Exception ignored) {
+            // Um aparelho sem IPv6 simplesmente nao usa o fallback IPv6.
+        }
+    }
+
+    private static boolean isUsableDnsAddress(InetAddress address) {
+        if (!(address instanceof Inet4Address) && !(address instanceof Inet6Address)) {
+            return false;
+        }
+        return !address.isAnyLocalAddress()
+                && !address.isLoopbackAddress()
+                && !address.isMulticastAddress()
+                && !address.isLinkLocalAddress();
+    }
+ private static String labelFor(DnsUpstream dns) {
         return dns == null || dns.dns == null ? null : dns.dns.getHostAddress();
     }
 
@@ -534,7 +636,7 @@ public class BlockerVpnService extends VpnService {
                     // Alguns kernels retornam 0 sem bloquear quando não há pacote.
                     // Sem esta pausa o leitor vira um loop de 100% de CPU.
                     try {
-                        Thread.sleep(20);
+                        Thread.sleep(50);
                     } catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         break;
@@ -804,38 +906,70 @@ public class BlockerVpnService extends VpnService {
         return response;
     }
 
-    private byte[] forwardQuery(byte[] query) {
-        List<DnsUpstream> candidates = upstreamCandidates;
-        if (candidates.isEmpty()) {
-            chooseUpstreamDns();
-            candidates = upstreamCandidates;
-        }
-        int index = 0;
-        for (DnsUpstream candidate : candidates) {
-            byte[] answer = queryUpstream(query, candidate, index == 0 ? 2200 : 1500);
-            if (answer != null) {
-                upstreamDns = candidate;
-                return answer;
-            }
-            index++;
-        }
-        return null;
-    }
+       private byte[] forwardQuery(byte[] query) {
+ List<DnsUpstream> candidates = upstreamCandidates;
+ if (candidates.isEmpty()
+ && SystemClock.elapsedRealtime() - lastUpstreamRefresh >= 1500) {
+ refreshUpstreamDns(true);
+ candidates = upstreamCandidates;
+ }
+ if (candidates.isEmpty()) return null;
 
-    private byte[] queryUpstream(byte[] query, DnsUpstream candidate, int timeoutMs) {
+ long now = SystemClock.elapsedRealtime();
+ DnsUpstream preferred = upstreamDns;
+ boolean preferredCooling = preferred != null
+ && preferred == failedUpstream
+ && now - failedUpstreamAt < UPSTREAM_FAILURE_BACKOFF_MS;
+ int attempts = 0;
+ if (preferred != null && !preferredCooling) {
+ byte[] answer = queryUpstream(query, preferred, 1200);
+ if (answer != null) {
+ upstreamDns = preferred;
+ failedUpstream = null;
+ return answer;
+ }
+ failedUpstream = preferred;
+ failedUpstreamAt = SystemClock.elapsedRealtime();
+ attempts++;
+ }
+
+ for (DnsUpstream candidate : candidates) {
+ if (candidate == preferred) continue;
+ if (candidate == failedUpstream
+ && now - failedUpstreamAt < UPSTREAM_FAILURE_BACKOFF_MS) {
+ continue;
+ }
+ byte[] answer = queryUpstream(query, candidate, 900);
+ if (answer != null) {
+ upstreamDns = candidate;
+ failedUpstream = null;
+ return answer;
+ }
+ failedUpstream = candidate;
+ failedUpstreamAt = now;
+ attempts++;
+ if (attempts >= 4) break;
+ }
+ return null;
+ }
+
+ private byte[] queryUpstream(byte[] query, DnsUpstream candidate, int timeoutMs) {
         if (candidate == null || candidate.dns == null) return null;
         DatagramSocket socket = null;
         try {
-            socket = new DatagramSocket();
+            socket = openDnsSocket(candidate);
+            if (socket == null) return null;
+            if (!protect(socket)) {
+                Log.w(TAG, "Não foi possível proteger o socket de DNS");
+                return null;
+            }
             if (candidate.network != null) {
                 try {
                     candidate.network.bindSocket(socket);
                 } catch (Exception e) {
                     Log.w(TAG, "Não foi possível fixar o DNS na rede " + candidate.network, e);
+                    return null;
                 }
-            }
-            if (!protect(socket)) {
-                Log.w(TAG, "Não foi possível proteger o socket de DNS; seguindo direto.");
             }
             socket.setSoTimeout(timeoutMs);
             DatagramPacket request = new DatagramPacket(query, query.length, candidate.dns, 53);
@@ -853,7 +987,24 @@ public class BlockerVpnService extends VpnService {
         }
     }
 
-    private byte[] buildResponsePacket(byte[] request, int ihl, int srcPort, byte[] dnsAnswer) {
+    private DatagramSocket openDnsSocket(DnsUpstream candidate) {
+        if (candidate.dns instanceof Inet6Address) {
+            try {
+                DatagramChannel channel = DatagramChannel.open(StandardProtocolFamily.INET6);
+                return channel.socket();
+            } catch (Exception e) {
+                Log.w(TAG, "IPv6 indisponivel para o DNS upstream", e);
+                return null;
+            }
+        }
+        try {
+            return new DatagramSocket();
+        } catch (Exception e) {
+            Log.w(TAG, "Não foi possível abrir socket de DNS", e);
+            return null;
+        }
+    }
+ private byte[] buildResponsePacket(byte[] request, int ihl, int srcPort, byte[] dnsAnswer) {
         int udpLength = 8 + dnsAnswer.length;
         int totalLength = 20 + udpLength;
         if (totalLength > 65535) return null;
@@ -1064,7 +1215,9 @@ public class BlockerVpnService extends VpnService {
 
     private static int notificationDetailColor(String title) {
         if (title.startsWith("Falha")) return Color.parseColor("#FFB3BE");
-        if (title.startsWith("Iniciando")) return Color.parseColor("#E4C08A");
+        if (title.startsWith("Iniciando") || title.startsWith("Reative")) {
+            return Color.parseColor("#E4C08A");
+        }
         return Color.parseColor("#9FC9AE");
     }
 
