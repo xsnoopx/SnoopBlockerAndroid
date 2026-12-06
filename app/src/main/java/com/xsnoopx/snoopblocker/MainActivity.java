@@ -639,6 +639,30 @@ public class MainActivity extends Activity {
         domainedValue.setPadding(0, dp(5), 0, 0);
         domainsCard.addView(domainedValue);
 
+        LinearLayout readerCard = card(CARD);
+        LinearLayout.LayoutParams readerParams = matchWrap();
+        readerParams.setMargins(0, dp(14), 0, 0);
+        root.addView(readerCard, readerParams);
+
+        TextView readerTitle = text("LEITOR SNOOP", 10, ACCENT, true);
+        readerTitle.setLetterSpacing(0.14f);
+        readerCard.addView(readerTitle);
+
+        TextView readerBody = text(
+                "Páginas com aviso de anti-adblock: abra o link no leitor e o muro é removido. "
+                        + "A proteção DNS continua bloqueando os anúncios de verdade.",
+                12.5f, MUTED, false);
+        readerBody.setLineSpacing(dp(3), 1f);
+        readerBody.setPadding(0, dp(7), 0, dp(10));
+        readerCard.addView(readerBody);
+
+        TextView readerButton = pill("ABRIR O LEITOR", ACCENT, Color.parseColor("#160B24"));
+        readerButton.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            startActivity(new Intent(this, ReaderActivity.class));
+        });
+        readerCard.addView(readerButton, matchWrap());
+
         optionsToggle = text(optionsExpanded ? "OCULTAR OPÇÕES" : "MOSTRAR + OPÇÕES", 12, ACCENT, true);
         optionsToggle.setGravity(Gravity.CENTER);
         optionsToggle.setMinHeight(dp(46));
