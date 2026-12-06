@@ -16,6 +16,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -338,10 +339,22 @@ public class ReaderActivity extends Activity {
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        hideKeyboard();
+        if (urlInput != null) urlInput.clearFocus();
         showWeb();
         if (web != null) {
             web.loadUrl(url);
         }
+    }
+
+    private void hideKeyboard() {
+        View focus = getCurrentFocus();
+        if (focus == null) return;
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null) {
+            imm.hideSoftInputFromWindow(focus.getWindowToken(), 0);
+        }
+        focus.clearFocus();
     }
 
     private void showEmpty() {
