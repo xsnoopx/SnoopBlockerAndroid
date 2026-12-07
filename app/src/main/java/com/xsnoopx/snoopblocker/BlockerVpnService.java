@@ -356,18 +356,31 @@ public class BlockerVpnService extends VpnService {
             upstreamDns = chooseUpstreamDns();
             upstreamLabel = labelFor(upstreamDns);
             Intent prepare = VpnService.prepare(this);
- if (prepare != null) {
- Log.w(TAG, "VPN precisa de autorização do usuário");
- lastError = "Toque no aviso para autorizar a VPN.";
- // Mantem o aviso em primeiro plano, mas sem tentar establish() em loop:
- // cada tentativa acordava o aparelho a cada 10 s e esquentava a bateria.
- prefs.edit().putBoolean("running", true).apply();
- if (notificationManager != null) {
- notificationManager.notify(NOTIFICATION_ID,
- buildNotification("Reative a proteção", lastError));
- }
- return;
- }
+            // No boot e logo depois de uma atualizacao, o Android pode levar alguns
+            // segundos para confirmar que a autorizacao da VPN continua valida. Antes de
+            // desistir (e ficar sem protecao), tenta de novo por ate 30 s.
+            int authAttempts = startFromBoot ? 7 : 1;
+            for (int auth = 1; prepare != null && auth < authAttempts && !stopping; auth++) {
+                Log.i(TAG, "Autorizacao da VPN ainda indisponivel; nova tentativa em 5 s");
+                try {
+                    Thread.sleep(5000);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                prepare = VpnService.prepare(this);
+            }
+            if (prepare != null) {
+                Log.w(TAG, "VPN precisa de autorização do usuário");
+                lastError = "Toque no aviso para autorizar a VPN.";
+                // Mantem o aviso em primeiro plano, mas sem tentar establish() em loop:
+                // cada tentativa acordava o aparelho a cada 10 s e esquentava a bateria.
+                if (notificationManager != null) {
+                    notificationManager.notify(NOTIFICATION_ID,
+                            buildNotification("Reative a proteção", lastError));
+                }
+                return;
+            }
 
  int attempts = startFromBoot ? 3 : 1;
  for (int attempt = 0; attempt < attempts && !stopping; attempt++) {

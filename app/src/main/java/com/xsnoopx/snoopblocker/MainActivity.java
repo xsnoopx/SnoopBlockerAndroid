@@ -15,6 +15,9 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.net.VpnService;
 import android.os.Build;
@@ -56,6 +59,8 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.net.IDN;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.text.NumberFormat;
 import java.util.ArrayList;
@@ -101,6 +106,8 @@ public class MainActivity extends Activity {
     private TextView diagnosticsUpstream;
     private TextView diagnosticsPrivateDns;
     private TextView diagnosticsApps;
+    private TextView diagnosticsBlockTest;
+    private TextView blockTestAction;
     private TextView privateDnsAction;
     private TextView appsFilterAction;
     private TextView domainedValue;
@@ -155,7 +162,10 @@ public class MainActivity extends Activity {
             optionsExpanded = savedInstanceState.getBoolean(STATE_OPTIONS_EXPANDED, false);
         }
         buildUi();
-        boolean wasRunning = prefs.getBoolean("running", false);
+        // Se a proteção já estava ativa alguma vez, o app tenta religar sozinho ao abrir
+        // (é o que recupera a VPN depois de uma atualização ou de o Android encerrar o serviço).
+        boolean wasRunning = prefs.getBoolean("running", false)
+                || prefs.getBoolean(BlockerVpnService.KEY_AUTO_START, false);
         boolean askedNotifications = maybeAskNotifications();
         if (!askedNotifications) {
             handler.postDelayed(this::maybeShowBatteryPrompt, 650);
@@ -1538,6 +1548,14 @@ public class MainActivity extends Activity {
         diagnosticsUpstream = diagnosticLine(diagCard);
         diagnosticsPrivateDns = diagnosticLine(diagCard);
         diagnosticsApps = diagnosticLine(diagCard);
+        diagnosticsBlockTest = diagnosticLine(diagCard);
+
+        blockTestAction = pill("TESTAR BLOQUEIO AGORA", Color.parseColor("#2B2038"), TEXT);
+        blockTestAction.setContentDescription("Testar se um domínio de anúncio está bloqueado neste aparelho");
+        blockTestAction.setOnClickListener(v -> runBlockTest());
+        LinearLayout.LayoutParams blockTestParams = matchWrap();
+        blockTestParams.setMargins(0, dp(12), 0, 0);
+        diagCard.addView(blockTestAction, blockTestParams);
 
         privateDnsAction = pill("ABRIR AJUSTES DE DNS PRIVADO", Color.parseColor("#2B2038"), TEXT);
         privateDnsAction.setContentDescription("Abrir as configurações de DNS privado do Android");
@@ -1584,6 +1602,60 @@ public class MainActivity extends Activity {
         int appCount = BlockerVpnService.selectedApps().size();
         setDiagnostic(diagnosticsApps, "Apps filtrados", appCount == 0 ? "todos" : appCount + " app(s)", TEXT);
         appsFilterAction.setVisibility(appCount == 0 ? View.GONE : View.VISIBLE);
+    }
+
+    private void runBlockTest() {
+        if (blockTestAction == null || diagnosticsBlockTest == null) return;
+        blockTestAction.setText("TESTANDO...");
+        blockTestAction.setEnabled(false);
+        Thread thread = new Thread(() -> {
+            boolean adBlocked;
+            try {
+                // Domínio de anúncio real: só resolve se o DNS estiver passando por fora da VPN.
+                InetAddress.getAllByName("pagead2.googlesyndication.com");
+                adBlocked = false;
+            } catch (UnknownHostException blocked) {
+                adBlocked = true;
+            } catch (Exception error) {
+                adBlocked = false;
+            }
+            boolean internetOk = isInternetValidated();
+            boolean finalAdBlocked = adBlocked;
+            runOnUiThread(() -> showBlockTestResult(finalAdBlocked, internetOk));
+        }, "snoop-block-test");
+        thread.start();
+    }
+
+    private boolean isInternetValidated() {
+        try {
+            ConnectivityManager manager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (manager == null) return false;
+            Network network = manager.getActiveNetwork();
+            NetworkCapabilities capabilities = network == null ? null : manager.getNetworkCapabilities(network);
+            return capabilities != null
+                    && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        } catch (Exception error) {
+            return false;
+        }
+    }
+
+    private void showBlockTestResult(boolean adBlocked, boolean internetOk) {
+        if (blockTestAction == null || diagnosticsBlockTest == null) return;
+        blockTestAction.setText("TESTAR BLOQUEIO AGORA");
+        blockTestAction.setEnabled(true);
+        if (adBlocked && internetOk) {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "anúncios bloqueados · internet ok", GREEN);
+        } else if (adBlocked) {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "bloqueando, mas sem internet agora", Color.parseColor("#FFD7B0"));
+        } else if (internetOk) {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "NÃO bloqueado: o DNS está passando por fora da VPN", RED);
+        } else {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "sem resposta: proteção desligada ou sem internet", Color.parseColor("#FFD7B0"));
+        }
     }
 
     private String privateDnsMode() {

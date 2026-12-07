@@ -2,20 +2,44 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
-## Release 1.0.9
+## Release 1.0.10
 
-- APK assinado: `dist/SnoopBlocker-1.0.9.apk`
-- Tamanho: `1.564.848` bytes (aprox. 1,49 MB)
-- SHA-256: `85567B5A086AF56F82735921B99D007919082881A7F03C3EF0281DF0E9634630`
+- APK assinado: `dist/SnoopBlocker-1.0.10.apk`
+- Tamanho: `1.565.704` bytes (aprox. 1,49 MB)
+- SHA-256: `17FB4D43B1B9FF1F2C6FA534016474F55410E08D7C4AECDF5E45F1B80C0F52DC`
 - Pacote: `com.xsnoopx.snoopblocker`
-- Versão: `1.0.9` (versionCode `17`)
+- Versão: `1.0.10` (versionCode `18`)
 - Android mínimo: 8.0 (API 26)
 - Alvo: Android 15 (API 35)
 - Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
 - SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
 
 Página do app: <https://snoop-apps.pages.dev/#apps>  
-Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.9>
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.10>
+
+## Novidades da 1.0.10
+
+### Leitor Snoop sem o atalho do Xerife Tech
+
+- O atalho **Abrir o Xerife Tech** saiu da tela inicial do leitor. O campo de link, o botão **Abrir link**, a barra de progresso, voltar e recarregar continuam iguais.
+- O leitor abre qualquer endereço colado, e o link compartilhado pelo Android continua caindo direto nele.
+
+### A proteção não fica mais desligada depois de atualizar ou reiniciar
+
+- Quando o Android ainda não confirmou a autorização da VPN no boot ou logo depois de uma atualização, o serviço tenta de novo por até 30 segundos antes de desistir, em vez de parar na primeira tentativa.
+- Se a proteção já esteve ligada alguma vez, abrir o app religa a VPN sozinho (quando o Android pede a confirmação, a janela do sistema aparece na hora).
+- O aviso **Reative a proteção** continua aparecendo quando o Android realmente precisa de uma nova autorização, e agora não marca mais a proteção como ativa sem o túnel estar de pé.
+
+### TESTAR BLOQUEIO AGORA
+
+- O card **DIAGNÓSTICO** ganhou um botão que resolve `pagead2.googlesyndication.com` na hora: **anúncios bloqueados · internet ok**, **NÃO bloqueado: o DNS está passando por fora da VPN** ou **sem resposta**.
+- Serve para provar em 2 segundos se o bloqueio está de pé no aparelho, sem precisar abrir um site cheio de anúncios.
+
+### Testado
+
+- Emulador Android 14: atualização por cima da 1.0.9 com a VPN ligada, proteção religada sozinha; `tun0` de pé; `doubleclick.net` sem resposta e `example.com` resolvendo.
+- Botão de teste: **anúncios bloqueados · internet ok** com a proteção ligada.
+- Leitor aberto sem o atalho do Xerife Tech.
 
 ## Novidades da 1.0.9
 
@@ -23,7 +47,7 @@ Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/
 
 - Muitos sites com anti-adblock, como o Xerife Tech, não são resolvidos pelo DNS: o muro é um overlay criado pelo JavaScript da própria página. Com a VPN ligada o anúncio é bloqueado, mas o site pode insistir e cobrir o conteúdo.
 - A 1.0.8 adiciona o **Leitor Snoop**: uma janela WebView dentro do app que abre o link, aplica a mesma correção da extensão Snoop Blocker 1.0.12 antes do site rodar e remove o overlay e o desfoque sem desligar a VPN.
-- O leitor tem campo de link, atalho **Abrir o Xerife Tech**, barra de progresso, voltar e recarregar.
+- O leitor tem campo de link, atalho **Abrir o Xerife Tech** (removido na 1.0.10), barra de progresso, voltar e recarregar.
 - O teclado fecha sozinho quando a página começa a carregar, em vez de cobrir metade do conteúdo.
 - No Android, o leitor aparece no menu **Compartilhar** para links de texto (ex.: Compartilhar > Leitor Snoop). Também há o card **Leitor Snoop** na tela principal.
 - Limitação: o leitor é uma janela própria; não altera o Chrome nem outros navegadores. O bloqueio por DNS continua sendo a proteção do dia a dia.

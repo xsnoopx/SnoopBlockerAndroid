@@ -172,11 +172,6 @@ public class ReaderActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView xerife = text("Abrir o Xerife Tech", 13, ACCENT, true);
-        xerife.setGravity(Gravity.CENTER);
-        xerife.setPadding(0, dp(16), 0, 0);
-        xerife.setOnClickListener(v -> loadUrl("https://xerifetech.com/"));
-        empty.addView(xerife);
     }
 
     @SuppressLint("SetJavaScriptEnabled")
