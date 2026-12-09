@@ -41,6 +41,13 @@ Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/
 - Botão de teste: **anúncios bloqueados · internet ok** com a proteção ligada.
 - Leitor aberto sem o atalho do Xerife Tech.
 
+## Limites do bloqueio por DNS (leia antes de reclamar de popunder)
+
+- O bloqueio do app é DNS: derruba o domínio do anúncio antes da página falar com ele. Funciona com banner, iframe, script externo e pop-up que busca algo fora.
+- Não funciona quando o anúncio não depende de rede externa: um script inline do próprio site, um div criado pelo JavaScript da página, um overlay/muro de anti-adblock ou uma propaganda servida pelo mesmo domínio do conteúdo. Nesses casos o navegador do aparelho (Chrome, Edge) é que precisa de proteção.
+- Exemplo real: no **skidrowreloaded.com** o primeiro clique cria um `div#dontfoid` transparente, fixo e do tamanho da tela (z-index 2147483647). O clique seguinte cai nesse div e abre um popunder em outra aba, e o link de download nunca abre. Como o script é inline, o DNS não tem o que bloquear: esse caso é do **Snoop Blocker para Chrome/Edge, versão 1.0.13**, que remove o div e barra o popunder. O Leitor Snoop também abre a página por dentro do app.
+- Regra prática: app Android = anúncios que vêm de fora (rede de anúncio, rastreador, telemetria). Extensão do navegador = anúncios e sequestros de clique que a própria página cria.
+
 ## Novidades da 1.0.9
 
 ### Leitor Snoop
