@@ -19,8 +19,8 @@ android {
         applicationId = "com.xsnoopx.snoopblocker"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.0.10"
+        versionCode = 19
+        versionName = "1.0.11"
     }
 
     buildFeatures {

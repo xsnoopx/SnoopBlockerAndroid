@@ -2,20 +2,51 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
-## Release 1.0.10
+## Release 1.0.11
 
-- APK assinado: `dist/SnoopBlocker-1.0.10.apk`
-- Tamanho: `1.565.704` bytes (aprox. 1,49 MB)
-- SHA-256: `17FB4D43B1B9FF1F2C6FA534016474F55410E08D7C4AECDF5E45F1B80C0F52DC`
+- APK assinado: `dist/SnoopBlocker-1.0.11.apk`
+- Tamanho: `1.567.964` bytes (aprox. 1,50 MB)
+- SHA-256: `0751B08B4ADABD128434BE03131A682EB98618361BEF54431613E68C71A89AE5`
 - Pacote: `com.xsnoopx.snoopblocker`
-- Versão: `1.0.10` (versionCode `18`)
+- Versão: `1.0.11` (versionCode `19`)
 - Android mínimo: 8.0 (API 26)
 - Alvo: Android 15 (API 35)
 - Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
 - SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
 
 Página do app: <https://snoop-apps.pages.dev/#apps>  
-Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.10>
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.11>
+
+## Novidades da 1.0.11
+
+### Escolher um app não derruba mais a VPN
+
+Relato: ao escolher um app na tela de apps, a VPN era desativada e o bloqueador parava de barrar anúncios.
+
+- Antes, salvar a lista mandava `ACTION_STOP` para o serviço e, 900 ms depois, a tela pedia `ACTION_START`. Se o start chegasse antes de a parada terminar, o serviço caía no guarda `if (running || starting || reader.isAlive())` e ignorava o pedido: a proteção ficava desligada até alguém abrir o app de novo.
+- Agora existe `ACTION_RESTART`: o próprio serviço incrementa uma geração, derruba a sessão antiga, espera a thread de leitura terminar e estabelece o túnel de novo **dentro do mesmo processo**. PID e `tun0` continuam de pé, e a proteção nunca aparece desligada na tela.
+- O contador de geração (`generation`) invalida qualquer start antigo que ainda esteja rodando: um start atrasado não religa a VPN por cima de um STOP do usuário.
+
+### APPS FORA DA VPN
+
+O segundo defeito do relato era a semântica da única lista existente:
+
+- A lista `APPS NA VPN` (`addAllowedApplication`) restringe o bloqueio a poucos apps — o resto do aparelho fica **sem** proteção. Quem marcava um app ali para "liberar" esse app obtinha o efeito contrário e via anúncios em todo o resto.
+- Entrou o card **APPS FORA DA VPN** (`vpn_apps_exempt`, `addDisallowedApplication`): o app marcado passa direto, sem bloqueio, e todo o resto continua filtrado. É o caminho para banco, app de trabalho ou qualquer app que não funcione com a VPN ligada.
+- O Android proíbe misturar `addAllowedApplication` e `addDisallowedApplication` na mesma VPN (`IllegalStateException`). Por isso salvar uma lista limpa a outra e avisa por Toast; o texto de cada cartão explica o que a lista faz.
+
+### Outros consertos da revisão
+
+- Teste de bloqueio: com `APPS NA VPN` preenchida o próprio Snoop fica fora do túnel, e o teste acusava **NÃO bloqueado** sem motivo. Agora avisa que o filtro de apps impede a verificação, e com a proteção desligada diz isso em vez de culpar o DNS.
+- `blockDomain` (aba Liberadas) agora respeita as exceções: bloquear um domínio que está sob uma exceção não fazia efeito nenhum e ainda dizia "Bloqueado".
+- O cartão de estatísticas passa a mostrar a contagem real de domínios carregada pela VPN em vez do número fixo do APK.
+- Guarda extra entre `establish()` e a criação das threads: se um STOP chegar nesse intervalo, o túnel é fechado em vez de ficar meio aberto.
+
+### Testado
+
+- Emulador Android 14, APK de release instalado do zero: ao liberar o Chrome, o log mostra `Apps fora da VPN: 1 de 1 liberado(s)`, o PID continua o mesmo, `tun0` não cai e a tela mostra "1 app liberado da VPN. O resto continua bloqueado."
+- Trocar para `APPS NA VPN` zera a lista de liberados e reinicia no mesmo processo (`Apps na VPN: 1 de 1 selecionado(s)`).
+- `ping doubleclick.net` sem resposta e `example.com` resolvendo com a proteção ligada.
 
 ## Novidades da 1.0.10
 

@@ -118,6 +118,7 @@ public class MainActivity extends Activity {
     private EditText customInput;
     private LinearLayout customList;
     private TextView appsSummary;
+    private TextView exemptSummary;
     private TextView historyTitle;
     private LinearLayout historyList;
     private TextView historyBlockedTab;
@@ -956,7 +957,7 @@ public class MainActivity extends Activity {
         appsCard.addView(title);
 
         TextView description = text(
-                "Escolha quais apps passam pelo bloqueio. Sem seleção, todos os apps são filtrados.",
+                "Marque os apps que devem passar pelo bloqueio. Sem seleção aqui, todos os apps são filtrados.",
                 12, MUTED, false);
         description.setPadding(0, dp(6), 0, 0);
         description.setLineSpacing(dp(2), 1f);
@@ -968,15 +969,53 @@ public class MainActivity extends Activity {
 
         TextView choose = pill("Escolher apps", ACCENT, Color.parseColor("#160B24"));
         choose.setContentDescription("Escolher apps que passam pela VPN");
-        choose.setOnClickListener(v -> showAppPicker());
+        choose.setOnClickListener(v -> showAppPicker(false));
         LinearLayout.LayoutParams chooseParams = matchWrap();
         chooseParams.setMargins(0, dp(10), 0, 0);
         appsCard.addView(choose, chooseParams);
+
+        View divider = new View(this);
+        divider.setBackgroundColor(BORDER);
+        LinearLayout.LayoutParams dividerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        dividerParams.setMargins(0, dp(16), 0, dp(14));
+        appsCard.addView(divider, dividerParams);
+
+        TextView exemptTitle = text("APPS FORA DA VPN", 10, ACCENT, true);
+        exemptTitle.setLetterSpacing(0.14f);
+        appsCard.addView(exemptTitle);
+
+        TextView exemptDescription = text(
+                "Apps liberados aqui continuam sem bloqueio e o resto do aparelho não perde a proteção. "
+                        + "É o caminho para um app que não funciona com a VPN ligada.",
+                12, MUTED, false);
+        exemptDescription.setPadding(0, dp(6), 0, 0);
+        exemptDescription.setLineSpacing(dp(2), 1f);
+        appsCard.addView(exemptDescription);
+
+        exemptSummary = text("", 12, TEXT, false);
+        exemptSummary.setPadding(0, dp(8), 0, 0);
+        appsCard.addView(exemptSummary);
+
+        TextView exemptChoose = pill("Liberar apps da VPN", Color.parseColor("#2B2038"), TEXT);
+        exemptChoose.setContentDescription("Escolher apps que ficam fora da VPN");
+        exemptChoose.setOnClickListener(v -> showAppPicker(true));
+        LinearLayout.LayoutParams exemptParams = matchWrap();
+        exemptParams.setMargins(0, dp(10), 0, 0);
+        appsCard.addView(exemptChoose, exemptParams);
         renderAppsSummary();
     }
 
     private Set<String> loadSelectedApps() {
-        Set<String> stored = prefs.getStringSet(BlockerVpnService.KEY_APPS, Collections.emptySet());
+        return loadPackages(BlockerVpnService.KEY_APPS);
+    }
+
+    private Set<String> loadExemptApps() {
+        return loadPackages(BlockerVpnService.KEY_APPS_EXEMPT);
+    }
+
+    private Set<String> loadPackages(String key) {
+        Set<String> stored = prefs.getStringSet(key, Collections.emptySet());
         if (stored == null) stored = Collections.emptySet();
         Set<String> result = new TreeSet<>();
         for (String value : stored) {
@@ -995,14 +1034,29 @@ public class MainActivity extends Activity {
     }
 
     private void renderAppsSummary() {
-        if (appsSummary == null) return;
+        int exempt = loadExemptApps().size();
         int count = loadSelectedApps().size();
-        appsSummary.setText(count == 0
-                ? "Todos os apps passam pela VPN."
-                : count + (count == 1 ? " app selecionado." : " apps selecionados."));
+        if (appsSummary != null) {
+            if (count == 0) {
+                appsSummary.setText("Todos os apps passam pela VPN.");
+            } else {
+                appsSummary.setText(count + (count == 1
+                        ? " app selecionado. O resto do aparelho fica fora do bloqueio."
+                        : " apps selecionados. O resto do aparelho fica fora do bloqueio."));
+            }
+        }
+        if (exemptSummary != null) {
+            if (exempt == 0) {
+                exemptSummary.setText("Nenhum app liberado. O bloqueio vale para todos.");
+            } else {
+                exemptSummary.setText(exempt + (exempt == 1
+                        ? " app liberado da VPN. O resto continua bloqueado."
+                        : " apps liberados da VPN. O resto continua bloqueado."));
+            }
+        }
     }
 
-    private void showAppPicker() {
+    private void showAppPicker(boolean exempt) {
         PackageManager pm = getPackageManager();
         Intent launcherIntent = new Intent(Intent.ACTION_MAIN);
         launcherIntent.addCategory(Intent.CATEGORY_LAUNCHER);
@@ -1028,13 +1082,14 @@ public class MainActivity extends Activity {
             return;
         }
 
-        Set<String> selected = loadSelectedApps();
+        Set<String> selected = exempt ? loadExemptApps() : loadSelectedApps();
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(8), dp(18), dp(8));
 
-        TextView hint = text(
-                "Nenhum app marcado = todos os apps. Marque os apps que devem passar pela VPN.",
+        TextView hint = text(exempt
+                        ? "Marque os apps que ficam fora da VPN. Eles continuam sem bloqueio e o resto do aparelho segue protegido."
+                        : "Nenhum app marcado = todos os apps. Marque os apps que devem passar pela VPN.",
                 12, MUTED, false);
         hint.setLineSpacing(dp(2), 1f);
         hint.setPadding(0, 0, 0, dp(8));
@@ -1071,7 +1126,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Apps na VPN")
+                .setTitle(exempt ? "Apps fora da VPN" : "Apps na VPN")
                 .setView(scroll)
                 .setPositiveButton("Salvar", null)
                 .setNegativeButton("Cancelar", null)
@@ -1083,17 +1138,25 @@ public class MainActivity extends Activity {
                         if (entry.getValue().isChecked()) chosen.add(entry.getKey());
                     }
                     dialog.dismiss();
-                    saveSelectedApps(chosen);
+                    if (exempt) {
+                        saveExemptApps(chosen);
+                    } else {
+                        saveSelectedApps(chosen);
+                    }
                 }));
         dialog.show();
     }
 
     private void saveSelectedApps(Set<String> packages) {
         Set<String> previous = loadSelectedApps();
-        Set<String> copy = new TreeSet<>();
-        for (String value : packages) {
-            String packageName = validPackage(value);
-            if (packageName != null) copy.add(packageName);
+        Set<String> copy = cleanPackages(packages);
+        // O Android nao aceita addAllowedApplication e addDisallowedApplication na
+        // mesma VPN. A ultima lista escolhida vale e a outra e limpa aqui.
+        boolean clearedExempt = !copy.isEmpty() && !loadExemptApps().isEmpty();
+        if (clearedExempt) {
+            prefs.edit().putStringSet(BlockerVpnService.KEY_APPS_EXEMPT,
+                    new HashSet<String>()).apply();
+            BlockerVpnService.setExemptApps(new TreeSet<String>());
         }
         prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(copy)).apply();
         BlockerVpnService.setSelectedApps(copy);
@@ -1102,9 +1165,49 @@ public class MainActivity extends Activity {
                 ? "Todos os apps passam pela VPN."
                 : copy.size() + (copy.size() == 1 ? " app na VPN." : " apps na VPN."),
                 Toast.LENGTH_SHORT).show();
-        if (!copy.equals(previous) && BlockerVpnService.isRunning()) {
+        if (clearedExempt) {
+            Toast.makeText(this, "A lista de apps fora da VPN foi limpa: as duas não podem valer juntas.",
+                    Toast.LENGTH_LONG).show();
+        }
+        if ((!copy.equals(previous) || clearedExempt) && BlockerVpnService.isRunning()) {
             restartVpnForApps();
         }
+    }
+
+    private void saveExemptApps(Set<String> packages) {
+        Set<String> previous = loadExemptApps();
+        Set<String> copy = cleanPackages(packages);
+        boolean clearedAllowed = !copy.isEmpty() && !loadSelectedApps().isEmpty();
+        if (clearedAllowed) {
+            prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<String>()).apply();
+            BlockerVpnService.setSelectedApps(new TreeSet<String>());
+        }
+        prefs.edit().putStringSet(BlockerVpnService.KEY_APPS_EXEMPT, new HashSet<>(copy)).apply();
+        BlockerVpnService.setExemptApps(copy);
+        renderAppsSummary();
+        Toast.makeText(this, copy.isEmpty()
+                ? "Nenhum app liberado: o bloqueio vale para todos."
+                : copy.size() + (copy.size() == 1
+                        ? " app fora da VPN. O resto continua bloqueado."
+                        : " apps fora da VPN. O resto continua bloqueado."),
+                Toast.LENGTH_SHORT).show();
+        if (clearedAllowed) {
+            Toast.makeText(this, "A lista de apps na VPN foi limpa: as duas não podem valer juntas.",
+                    Toast.LENGTH_LONG).show();
+        }
+        if ((!copy.equals(previous) || clearedAllowed) && BlockerVpnService.isRunning()) {
+            restartVpnForApps();
+        }
+    }
+
+    private Set<String> cleanPackages(Set<String> packages) {
+        Set<String> copy = new TreeSet<>();
+        if (packages == null) return copy;
+        for (String value : packages) {
+            String packageName = validPackage(value);
+            if (packageName != null && !getPackageName().equals(packageName)) copy.add(packageName);
+        }
+        return copy;
     }
 
     private void restartVpnForApps() {
@@ -1116,20 +1219,45 @@ public class MainActivity extends Activity {
             setStatusDot(ACCENT);
             statusDetail.setText("Aplicando a seleção de apps na VPN.");
         }
+        // O reinicio acontece dentro do servico (ACTION_RESTART) e nao como
+        // STOP seguido de START: parar por fora e religar 900 ms depois deixava
+        // a VPN desligada quando o start chegava antes do servico terminar de sair.
         Intent intent = new Intent(this, BlockerVpnService.class);
-        intent.setAction(BlockerVpnService.ACTION_STOP);
-        intent.putExtra(BlockerVpnService.EXTRA_KEEP_AUTO_START, true);
-        startService(intent);
+        intent.setAction(BlockerVpnService.ACTION_RESTART);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (Exception e) {
+            restartingVpn = false;
+            pendingStart = false;
+            Toast.makeText(this, "Não foi possível reiniciar a VPN: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+            refresh();
+            return;
+        }
         handler.removeCallbacks(restartVpnTask);
-        handler.postDelayed(restartVpnTask, 900);
-        Toast.makeText(this, "Reiniciando a VPN para aplicar os apps.", Toast.LENGTH_SHORT).show();
+        handler.postDelayed(restartVpnTask, 12000);
     }
 
+    /** Rede de seguranca: se a VPN nao voltou em 12 s, pede o start normal. */
     private final Runnable restartVpnTask = () -> {
         if (isFinishing() || isDestroyed() || !restartingVpn) return;
         restartingVpn = false;
-        startVpn();
+        if (BlockerVpnService.isRunning() || startingVpnRecently()) {
+            refresh();
+            return;
+        }
+        pendingStart = false;
+        requestVpn();
     };
+
+    /** true enquanto um start foi pedido e a VPN ainda pode subir sozinha. */
+    private boolean startingVpnRecently() {
+        return BlockerVpnService.lastError() == null;
+    }
 
     private Set<String> loadCustomBlocks() {
         Set<String> stored = prefs.getStringSet(BlockerVpnService.KEY_CUSTOM_BLOCKS, Collections.emptySet());
@@ -1396,6 +1524,11 @@ public class MainActivity extends Activity {
     }
 
     private void blockDomain(String domain) {
+        if (isCoveredBy(loadWhitelist(), domain)) {
+            Toast.makeText(this, domain + " está nas exceções. Remova a exceção primeiro.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         Set<String> domains = loadCustomBlocks();
         if (!domains.add(domain)) {
             Toast.makeText(this, "Já está bloqueado: " + domain, Toast.LENGTH_SHORT).show();
@@ -1600,12 +1733,36 @@ public class MainActivity extends Activity {
                 "hostname".equals(mode) ? Color.parseColor("#FFD7B0") : TEXT);
         privateDnsAction.setVisibility("hostname".equals(mode) ? View.VISIBLE : View.GONE);
         int appCount = BlockerVpnService.selectedApps().size();
-        setDiagnostic(diagnosticsApps, "Apps filtrados", appCount == 0 ? "todos" : appCount + " app(s)", TEXT);
-        appsFilterAction.setVisibility(appCount == 0 ? View.GONE : View.VISIBLE);
+        int exemptCount = BlockerVpnService.exemptApps().size();
+        String appsValue;
+        if (exemptCount == 0) {
+            appsValue = appCount == 0 ? "todos" : appCount + " app(s)";
+        } else {
+            appsValue = appCount == 0
+                    ? "todos, menos " + exemptCount + " liberado(s)"
+                    : appCount + " app(s), com exceções";
+        }
+        setDiagnostic(diagnosticsApps, "Apps filtrados", appsValue, TEXT);
+        appsFilterAction.setVisibility(appCount == 0 && exemptCount == 0 ? View.GONE : View.VISIBLE);
     }
 
     private void runBlockTest() {
         if (blockTestAction == null || diagnosticsBlockTest == null) return;
+        if (!BlockerVpnService.isRunning()) {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "proteção desligada: ligue a VPN para testar", Color.parseColor("#FFD7B0"));
+            return;
+        }
+        // Com a lista "APPS NA VPN" preenchida, o proprio Snoop fica fora do tunel
+        // e o teste resolveria o dominio de anuncio por fora, acusando falso
+        // negativo. Nesse caso o teste so vale para os apps marcados.
+        if (!BlockerVpnService.selectedApps().isEmpty()
+                && !BlockerVpnService.selectedApps().contains(getPackageName())) {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "filtro de apps ativo: o teste só vale dentro dos apps marcados",
+                    Color.parseColor("#FFD7B0"));
+            return;
+        }
         blockTestAction.setText("TESTANDO...");
         blockTestAction.setEnabled(false);
         Thread thread = new Thread(() -> {
@@ -1701,8 +1858,12 @@ public class MainActivity extends Activity {
 
     private void filterAllApps() {
         Set<String> empty = new TreeSet<>();
-        prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(empty)).apply();
+        prefs.edit()
+                .putStringSet(BlockerVpnService.KEY_APPS, new HashSet<String>())
+                .putStringSet(BlockerVpnService.KEY_APPS_EXEMPT, new HashSet<String>())
+                .apply();
         BlockerVpnService.setSelectedApps(empty);
+        BlockerVpnService.setExemptApps(empty);
         renderAppsSummary();
         refreshDiagnostics();
         if (BlockerVpnService.isRunning()) {
@@ -2060,6 +2221,8 @@ public class MainActivity extends Activity {
         for (String domain : loadCustomBlocks()) out.append(domain).append('\n');
         out.append("[apps]\n");
         for (String packageName : loadSelectedApps()) out.append(packageName).append('\n');
+        out.append("[apps_exempt]\n");
+        for (String packageName : loadExemptApps()) out.append(packageName).append('\n');
         return out.toString();
     }
 
@@ -2109,6 +2272,8 @@ public class MainActivity extends Activity {
                 data.customBlocks.add(line);
             } else if ("apps".equals(section)) {
                 data.apps.add(line);
+            } else if ("apps_exempt".equals(section)) {
+                data.exemptApps.add(line);
             }
         }
         return data;
@@ -2118,9 +2283,11 @@ public class MainActivity extends Activity {
         Set<String> exceptions = loadWhitelist();
         Set<String> customs = loadCustomBlocks();
         Set<String> apps = loadSelectedApps();
+        Set<String> exemptApps = loadExemptApps();
         int oldExceptions = exceptions.size();
         int oldCustoms = customs.size();
         int oldApps = apps.size();
+        int oldExempt = exemptApps.size();
 
         for (String raw : data.exceptions) {
             String domain = normalizeDomain(raw);
@@ -2144,26 +2311,49 @@ public class MainActivity extends Activity {
             }
         }
 
+        // As duas listas de apps nao convivem: o backup so traz a de liberados
+        // quando a lista de apps na VPN estiver vazia.
+        if (!apps.isEmpty()) {
+            exemptApps.clear();
+        } else {
+            for (String raw : data.exemptApps) {
+                String packageName = validPackage(raw);
+                if (packageName == null) continue;
+                try {
+                    getPackageManager().getPackageInfo(packageName, 0);
+                    exemptApps.add(packageName);
+                } catch (PackageManager.NameNotFoundException ignored) {
+                }
+            }
+        }
+
         int addedExceptions = exceptions.size() - oldExceptions;
         int addedCustoms = customs.size() - oldCustoms;
         int addedApps = apps.size() - oldApps;
-        if (addedExceptions == 0 && addedCustoms == 0 && addedApps == 0) {
+        int addedExempt = exemptApps.size() - oldExempt;
+        if (addedExceptions == 0 && addedCustoms == 0 && addedApps == 0 && addedExempt == 0) {
             Toast.makeText(this, "Nenhum item novo para importar.", Toast.LENGTH_SHORT).show();
             return;
         }
 
         if (addedExceptions != 0) saveWhitelist(exceptions);
         if (addedCustoms != 0) saveCustomBlocks(customs);
-        if (addedApps != 0) {
+        if (addedApps != 0 || addedExempt != 0) {
             Set<String> copy = new TreeSet<>(apps);
-            prefs.edit().putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(copy)).apply();
+            Set<String> exemptCopy = new TreeSet<>(exemptApps);
+            prefs.edit()
+                    .putStringSet(BlockerVpnService.KEY_APPS, new HashSet<>(copy))
+                    .putStringSet(BlockerVpnService.KEY_APPS_EXEMPT, new HashSet<>(exemptCopy))
+                    .apply();
             BlockerVpnService.setSelectedApps(copy);
+            BlockerVpnService.setExemptApps(exemptCopy);
             renderAppsSummary();
         }
 
         Toast.makeText(this, "Importado: " + addedExceptions + " exceção(ões), "
-                + addedCustoms + " bloqueio(s), " + addedApps + " app(s).", Toast.LENGTH_LONG).show();
-        if (addedApps != 0 && BlockerVpnService.isRunning()) {
+                + addedCustoms + " bloqueio(s), " + addedApps + " app(s) na VPN, "
+                + addedExempt + " app(s) liberado(s).", Toast.LENGTH_LONG).show();
+        if ((addedApps != 0 || addedExempt != 0) && BlockerVpnService.isRunning()) {
             restartVpnForApps();
         }
     }
@@ -2172,6 +2362,7 @@ public class MainActivity extends Activity {
         final Set<String> exceptions = new TreeSet<>();
         final Set<String> customBlocks = new TreeSet<>();
         final Set<String> apps = new TreeSet<>();
+        final Set<String> exemptApps = new TreeSet<>();
     }
 
     private void hideKeyboard() {
@@ -2465,20 +2656,25 @@ public class MainActivity extends Activity {
     private void refresh() {
         boolean running = BlockerVpnService.isRunning();
         if (statusText == null) return;
-        if (running && restartingVpn) {
-            statusText.setText("Reiniciando...");
-            statusText.setTextColor(ACCENT);
-            setStatusDot(ACCENT);
-            statusDetail.setText("Aplicando a seleção de apps na VPN.");
-        } else if (running) {
+        if (running) {
+            // A VPN voltou: encerra o estado de reinicio e cancela a rede de seguranca.
+            restartingVpn = false;
             pendingStart = false;
+            handler.removeCallbacks(restartVpnTask);
             statusText.setText("Protegido");
             statusText.setTextColor(GREEN);
             setStatusDot(GREEN);
             Set<String> selectedApps = BlockerVpnService.selectedApps();
-            String detail = selectedApps.isEmpty()
-                    ? "Bloqueando consultas DNS em todo o aparelho."
-                    : "Bloqueando consultas DNS de " + selectedApps.size() + " app(s) selecionado(s).";
+            Set<String> exemptApps = BlockerVpnService.exemptApps();
+            String detail;
+            if (!exemptApps.isEmpty()) {
+                detail = "Bloqueando consultas DNS em todo o aparelho, menos "
+                        + exemptApps.size() + " app(s) liberado(s).";
+            } else if (!selectedApps.isEmpty()) {
+                detail = "Bloqueando consultas DNS de " + selectedApps.size() + " app(s) selecionado(s).";
+            } else {
+                detail = "Bloqueando consultas DNS em todo o aparelho.";
+            }
             int detailColor = MUTED;
             long received = BlockerVpnService.totalQueries();
             if (received > 0) {
@@ -2516,6 +2712,13 @@ public class MainActivity extends Activity {
         if (blockedValue != null) {
             blockedValue.setText(NumberFormat.getIntegerInstance(new Locale("pt", "BR"))
                     .format(BlockerVpnService.blockedCount()));
+        }
+        // A contagem real da lista so existe depois que o servico carrega o arquivo:
+        // antes disso o cartao mantem o valor publicado com o APK.
+        int domains = BlockerVpnService.domainCount();
+        if (domainedValue != null && domains > 0) {
+            domainedValue.setText(NumberFormat.getIntegerInstance(new Locale("pt", "BR"))
+                    .format(domains));
         }
         renderAppsSummary();
         renderHistory();

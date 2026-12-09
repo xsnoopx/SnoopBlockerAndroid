@@ -57,11 +57,16 @@ public class BlockerVpnService extends VpnService {
     public static final String ACTION_START = "com.xsnoopx.snoopblocker.START";
     public static final String ACTION_STOP = "com.xsnoopx.snoopblocker.STOP";
     public static final String ACTION_REFRESH_NOTIFICATION = "com.xsnoopx.snoopblocker.REFRESH_NOTIFICATION";
+    /** Reinicia a VPN no proprio servico, sem parar e religar por fora. */
+    public static final String ACTION_RESTART = "com.xsnoopx.snoopblocker.RESTART";
     public static final String PREFS_NAME = "snoop_blocker";
     public static final String KEY_NOTIF_SILENT = "notif_silent";
     public static final String KEY_WHITELIST = "whitelist";
     public static final String KEY_CUSTOM_BLOCKS = "custom_blocks";
+    /** Apps que passam pela VPN (lista de inclusao). */
     public static final String KEY_APPS = "vpn_apps";
+    /** Apps liberados da VPN: o DNS deles nao passa pelo bloqueador. */
+    public static final String KEY_APPS_EXEMPT = "vpn_apps_exempt";
     public static final String KEY_AUTO_START = "auto_start";
     public static final String EXTRA_KEEP_AUTO_START = "keep_auto_start";
     public static final String EXTRA_FROM_BOOT = "from_boot";
@@ -87,6 +92,7 @@ public class BlockerVpnService extends VpnService {
     private static volatile Set<String> whitelist = Collections.emptySet();
     private static volatile Set<String> customBlocks = Collections.emptySet();
     private static volatile Set<String> selectedApps = Collections.emptySet();
+    private static volatile Set<String> exemptApps = Collections.emptySet();
     private static final AtomicLong totalQueries = new AtomicLong();
     private static volatile long startedAt;
     private static volatile String upstreamLabel;
@@ -102,6 +108,12 @@ public class BlockerVpnService extends VpnService {
     private volatile boolean starting;
     private volatile boolean startFromBoot;
     private volatile long lastNotificationUpdate;
+    /**
+     * Contador de geracao do ciclo de vida. So um start pode estar valendo por vez:
+     * parar ou reiniciar incrementa o numero, e qualquer start antigo que ainda
+     * esteja rodando desiste em vez de religar a VPN por cima do usuario.
+     */
+    private volatile int generation;
     private HashSet<String> blockedDomains;
     private volatile DnsUpstream upstreamDns;
     private volatile List<DnsUpstream> upstreamCandidates = Collections.emptyList();
@@ -148,6 +160,11 @@ public class BlockerVpnService extends VpnService {
         return selectedApps;
     }
 
+    /** Apps que o usuario liberou da VPN (o DNS deles passa direto). */
+    public static Set<String> exemptApps() {
+        return exemptApps;
+    }
+
     public static Map<String, Integer> blockedHistorySnapshot() {
         synchronized (historyLock) {
             return new LinkedHashMap<>(blockedHistory);
@@ -183,6 +200,7 @@ public class BlockerVpnService extends VpnService {
         loadWhitelist();
         loadCustomBlocks();
         loadSelectedApps();
+        loadExemptApps();
         createChannel();
     }
 
@@ -270,6 +288,15 @@ public class BlockerVpnService extends VpnService {
             return START_NOT_STICKY;
         }
 
+        if (ACTION_RESTART.equals(action)) {
+            // Reinicio pedido pela tela de apps: o servico mesmo derruba e sobe de
+            // novo. Antes a tela mandava STOP e, 900 ms depois, START; quando o
+            // START chegava cedo demais o servico ignorava e a protecao ficava
+            // desligada (era o que acontecia ao escolher um app).
+            restartForApps();
+            return START_STICKY;
+        }
+
         if (ACTION_REFRESH_NOTIFICATION.equals(action)) {
             // O modo silencioso mudou. Os canais ja existem, entao basta republicar o
             // aviso em primeiro plano no canal novo: nenhum canal e apagado aqui.
@@ -294,7 +321,8 @@ public class BlockerVpnService extends VpnService {
         lastError = null;
         stopping = false;
         starting = true;
-        new Thread(this::startVpn, "snoop-vpn-start").start();
+        final int generationNow = generation;
+        new Thread(() -> startVpn(generationNow), "snoop-vpn-start").start();
         return START_STICKY;
     }
 
@@ -345,13 +373,18 @@ public class BlockerVpnService extends VpnService {
         static final int SPECIAL_USE = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
     }
 
-    private void startVpn() {
+    private boolean aborted(int generationNow) {
+        return generationNow != generation || stopping;
+    }
+
+    private void startVpn(int generationNow) {
         try {
             if (blockedDomains == null) loadBlocklist();
             loadWhitelist();
             loadCustomBlocks();
             loadSelectedApps();
-            if (stopping) return;
+            loadExemptApps();
+            if (aborted(generationNow)) return;
 
             upstreamDns = chooseUpstreamDns();
             upstreamLabel = labelFor(upstreamDns);
@@ -360,7 +393,8 @@ public class BlockerVpnService extends VpnService {
             // segundos para confirmar que a autorizacao da VPN continua valida. Antes de
             // desistir (e ficar sem protecao), tenta de novo por ate 30 s.
             int authAttempts = startFromBoot ? 7 : 1;
-            for (int auth = 1; prepare != null && auth < authAttempts && !stopping; auth++) {
+            for (int auth = 1; prepare != null && auth < authAttempts
+                    && !aborted(generationNow); auth++) {
                 Log.i(TAG, "Autorizacao da VPN ainda indisponivel; nova tentativa em 5 s");
                 try {
                     Thread.sleep(5000);
@@ -370,6 +404,7 @@ public class BlockerVpnService extends VpnService {
                 }
                 prepare = VpnService.prepare(this);
             }
+            if (aborted(generationNow)) return;
             if (prepare != null) {
                 Log.w(TAG, "VPN precisa de autorização do usuário");
                 lastError = "Toque no aviso para autorizar a VPN.";
@@ -383,7 +418,7 @@ public class BlockerVpnService extends VpnService {
             }
 
  int attempts = startFromBoot ? 3 : 1;
- for (int attempt = 0; attempt < attempts && !stopping; attempt++) {
+ for (int attempt = 0; attempt < attempts && !aborted(generationNow); attempt++) {
  Builder builder = new Builder();
                 builder.setSession("Snoop Blocker");
                 builder.addAddress("10.111.222.2", 32);
@@ -397,18 +432,7 @@ public class BlockerVpnService extends VpnService {
                 builder.setMtu(1500);
                 builder.setBlocking(true);
 
-                int allowedApps = 0;
-                for (String packageName : selectedApps) {
-                    try {
-                        builder.addAllowedApplication(packageName);
-                        allowedApps++;
-                    } catch (PackageManager.NameNotFoundException e) {
-                        Log.w(TAG, "App selecionado não está instalado: " + packageName);
-                    }
-                }
-                Log.i(TAG, "Apps na VPN: " + (selectedApps.isEmpty()
-                        ? "todos"
-                        : allowedApps + " de " + selectedApps.size() + " selecionado(s)"));
+                configureApps(builder);
 
                 tun = builder.establish();
                 if (tun != null) break;
@@ -422,11 +446,18 @@ public class BlockerVpnService extends VpnService {
                     }
                 }
             }
-            if (stopping) return;
+            if (aborted(generationNow)) {
+                closeTun();
+                return;
+            }
             if (tun == null) {
                 throw new IOException("O Android não autorizou a interface VPN.");
             }
 
+            if (aborted(generationNow)) {
+                closeTun();
+                return;
+            }
             input = new FileInputStream(tun.getFileDescriptor());
             output = new FileOutputStream(tun.getFileDescriptor());
             blockedQueries.set(0);
@@ -454,8 +485,77 @@ public class BlockerVpnService extends VpnService {
             postShortcutAttention(this);
             stopSelf();
         } finally {
-            starting = false;
+            if (generationNow == generation) {
+                starting = false;
+            }
         }
+    }
+
+    /**
+     * Aplica as listas de apps na interface VPN.
+     *
+     * Apps fora da VPN usam addDisallowedApplication; apps na VPN usam
+     * addAllowedApplication. O Android nao deixa misturar as duas chamadas na
+     * mesma VPN (lanca IllegalStateException), entao a lista de liberados tem
+     * prioridade e a tela nunca deixa as duas preenchidas ao mesmo tempo.
+     */
+    private void configureApps(Builder builder) {
+        Set<String> exempt = exemptApps;
+        Set<String> allowed = selectedApps;
+        if (!exempt.isEmpty()) {
+            int applied = 0;
+            for (String packageName : exempt) {
+                if (getPackageName().equals(packageName)) continue;
+                try {
+                    builder.addDisallowedApplication(packageName);
+                    applied++;
+                } catch (PackageManager.NameNotFoundException e) {
+                    Log.w(TAG, "App liberado não está instalado: " + packageName);
+                }
+            }
+            Log.i(TAG, "Apps fora da VPN: " + applied + " de " + exempt.size() + " liberado(s)");
+            return;
+        }
+        if (!allowed.isEmpty()) {
+            int applied = 0;
+            for (String packageName : allowed) {
+                if (getPackageName().equals(packageName)) continue;
+                try {
+                    builder.addAllowedApplication(packageName);
+                    applied++;
+                } catch (PackageManager.NameNotFoundException e) {
+                    Log.w(TAG, "App selecionado não está instalado: " + packageName);
+                }
+            }
+            Log.i(TAG, "Apps na VPN: " + applied + " de " + allowed.size() + " selecionado(s)");
+            return;
+        }
+        Log.i(TAG, "Apps na VPN: todos");
+    }
+
+    /**
+     * Reinicia a VPN para aplicar a selecao de apps sem a corrida de parar por
+     * fora e religar em um tempo fixo: o proprio servico encerra a sessao atual
+     * e so chama startVpn() depois que o leitor antigo saiu.
+     */
+    private void restartForApps() {
+        final Thread oldReader = reader;
+        stopVpn();
+        startInForegroundSafe("Reiniciando", "Aplicando a seleção de apps...");
+        final int generationNow = generation;
+        starting = true;
+        new Thread(() -> {
+            if (oldReader != null) {
+                try {
+                    oldReader.join(2500);
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (generationNow != generation) return;
+            stopping = false;
+            startVpn(generationNow);
+        }, "snoop-vpn-restart").start();
     }
 
     private void loadBlocklist() throws IOException {
@@ -818,6 +918,31 @@ public class BlockerVpnService extends VpnService {
         }
         selectedApps = Collections.unmodifiableSet(copy);
         Log.i(TAG, "Apps na VPN carregados: " + (copy.isEmpty() ? "todos" : copy.size()));
+    }
+
+    private void loadExemptApps() {
+        Set<String> stored = prefs == null
+                ? Collections.emptySet()
+                : prefs.getStringSet(KEY_APPS_EXEMPT, Collections.emptySet());
+        HashSet<String> copy = new HashSet<>();
+        for (String value : stored) {
+            String packageName = normalizePackage(value);
+            if (packageName != null) copy.add(packageName);
+        }
+        exemptApps = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Apps fora da VPN carregados: " + copy.size());
+    }
+
+    public static void setExemptApps(Collection<String> packages) {
+        HashSet<String> copy = new HashSet<>();
+        if (packages != null) {
+            for (String value : packages) {
+                String packageName = normalizePackage(value);
+                if (packageName != null) copy.add(packageName);
+            }
+        }
+        exemptApps = Collections.unmodifiableSet(copy);
+        Log.i(TAG, "Apps fora da VPN atualizados: " + copy.size());
     }
 
     public static void setSelectedApps(Collection<String> packages) {
@@ -1235,8 +1360,12 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void stopVpn() {
+        // Invalida qualquer start em andamento: ele para nos checkpoints de
+        // aborted() em vez de religar a VPN logo depois desta parada.
+        generation++;
         stopping = true;
         running = false;
+        starting = false;
         unregisterNetworkCallback();
         closeTun();
         if (reader != null) {
