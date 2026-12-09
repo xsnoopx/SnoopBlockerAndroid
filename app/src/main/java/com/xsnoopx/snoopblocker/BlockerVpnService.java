@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -49,6 +50,12 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 public class BlockerVpnService extends VpnService {
@@ -80,6 +87,9 @@ public class BlockerVpnService extends VpnService {
     public static final int SHORTCUT_NOTIFICATION_ID = 42;
     private static final int MAX_HISTORY = 100;
     private static final long UPSTREAM_FAILURE_BACKOFF_MS = 30000;
+    /** Tempo de espera do servidor DNS preferido e dos reservas. */
+    private static final int UPSTREAM_TIMEOUT_MS = 1500;
+    private static final int UPSTREAM_FALLBACK_TIMEOUT_MS = 1200;
     private static final String[] FALLBACK_DNS_V4 = {"1.1.1.1", "8.8.8.8"};
     private static final String[] FALLBACK_DNS_V6 = {
         "2606:4700:4700::1111", "2001:4860:4860::8888"
@@ -100,9 +110,33 @@ public class BlockerVpnService extends VpnService {
     private static final LinkedHashMap<String, Integer> blockedHistory = new LinkedHashMap<>();
     private static final LinkedHashMap<String, Integer> allowedHistory = new LinkedHashMap<>();
 
+    /**
+     * Sessao do tunel: cada establish() cria uma sessao nova, e o leitor so pode
+     * ler, escrever e limpar a sessao que ele mesmo abriu. Sem isso, o leitor
+     * antigo (que fica preso no read() ate o fd fechar) terminava depois do
+     * restart e fechava o tun NOVO: a tela continuava "Protegido", o tun0
+     * continuava de pe, mas nada era bloqueado ate reiniciar tudo de novo.
+     */
+    private static final class Session {
+        final int id;
+        final ParcelFileDescriptor tun;
+        final FileInputStream in;
+        final FileOutputStream out;
+        final Object writeLock = new Object();
+
+        Session(int id, ParcelFileDescriptor tun, FileInputStream in, FileOutputStream out) {
+            this.id = id;
+            this.tun = tun;
+            this.in = in;
+            this.out = out;
+        }
+    }
+
+    private volatile Session session;
+    private int sessionSeq;
+    private ExecutorService workers;
+    /** Fd recem-criado pelo establish(), antes de virar sessao. */
     private ParcelFileDescriptor tun;
-    private FileInputStream input;
-    private FileOutputStream output;
     private Thread reader;
     private volatile boolean stopping;
     private volatile boolean starting;
@@ -458,8 +492,12 @@ public class BlockerVpnService extends VpnService {
                 closeTun();
                 return;
             }
-            input = new FileInputStream(tun.getFileDescriptor());
-            output = new FileOutputStream(tun.getFileDescriptor());
+            ParcelFileDescriptor descriptor = tun;
+            FileInputStream newInput = new FileInputStream(descriptor.getFileDescriptor());
+            FileOutputStream newOutput = new FileOutputStream(descriptor.getFileDescriptor());
+            Session newSession = new Session(++sessionSeq, descriptor, newInput, newOutput);
+            session = newSession;
+            tun = null;
             blockedQueries.set(0);
             totalQueries.set(0);
             startedAt = SystemClock.elapsedRealtime();
@@ -468,8 +506,9 @@ public class BlockerVpnService extends VpnService {
             lastError = null;
             prefs.edit().putBoolean("running", true).apply();
             updateNotification("Protegido", "VPN local ativa");
+            startWorkers();
 
-            reader = new Thread(this::readLoop, "snoop-dns-reader");
+            reader = new Thread(() -> readLoop(newSession), "snoop-dns-reader");
             reader.start();
         } catch (Exception e) {
             Log.e(TAG, "Falha ao iniciar VPN", e);
@@ -678,29 +717,67 @@ public class BlockerVpnService extends VpnService {
                     + (wifi ? 5 : 0)
                     + (cellular ? 4 : 0);
             LinkProperties properties = manager.getLinkProperties(network);
+            // DNS IPv6 so entra quando a rede realmente tem um endereco IPv6 global.
+            // Sem isso, um fec0:: (que nao sai do lugar) virava o servidor preferido
+            // e cada consulta esperava o timeout antes de tentar o IPv4.
+            boolean hasGlobalIpv6 = properties != null
+                    && hasGlobalIpv6Address(properties);
             if (properties != null) {
                 for (InetAddress address : properties.getDnsServers()) {
                     if (!isUsableDnsAddress(address)) continue;
+                    if (address instanceof Inet6Address) {
+                        if (!hasGlobalIpv6) continue;
+                        addUpstreamCandidate(candidates, network, address, score - 15);
+                        continue;
+                    }
                     addUpstreamCandidate(candidates, network, address, score + 10);
                 }
             }
             if (hasInternet) {
-                addFallbackUpstreams(candidates, network, score - 100);
+                addFallbackUpstreams(candidates, network, score - 100, hasGlobalIpv6);
             }
         }
 
         candidates.sort((a, b) -> Integer.compare(b.score, a.score));
         upstreamCandidates = Collections.unmodifiableList(candidates);
         upstreamDns = candidates.isEmpty() ? null : candidates.get(0);
-        failedUpstream = null;
+        // O servidor que acabou de falhar continua marcado: recar na troca de rede
+        // fazia a primeira consulta de cada app pagar o mesmo timeout de novo.
+        if (failedUpstream != null && !containsCandidate(candidates, failedUpstream)) {
+            failedUpstream = null;
+        }
         lastUpstreamRefresh = SystemClock.elapsedRealtime();
         return upstreamDns;
     }
 
+    private static boolean containsCandidate(List<DnsUpstream> candidates, DnsUpstream wanted) {
+        for (DnsUpstream candidate : candidates) {
+            if (candidate == wanted) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasGlobalIpv6Address(LinkProperties properties) {
+        for (LinkAddress address : properties.getLinkAddresses()) {
+            InetAddress value = address.getAddress();
+            if (value instanceof Inet6Address && !value.isLinkLocalAddress()
+                    && !value.isLoopbackAddress()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void addUpstreamCandidate(List<DnsUpstream> candidates,
             Network network, InetAddress address, int score) {
+        // O socket de encaminhamento sai pela rede padrao, entao o mesmo endereco
+        // vindo de duas redes seria tentado duas vezes com dois timeouts.
         for (DnsUpstream existing : candidates) {
-            if (existing.network.equals(network) && existing.dns.equals(address)) {
+            if (existing.dns.equals(address)) {
+                if (score > existing.score) {
+                    candidates.remove(existing);
+                    break;
+                }
                 return;
             }
         }
@@ -708,12 +785,14 @@ public class BlockerVpnService extends VpnService {
     }
 
     private static void addFallbackUpstreams(List<DnsUpstream> candidates,
-            Network network, int score) {
+            Network network, int score, boolean hasGlobalIpv6) {
         for (String value : FALLBACK_DNS_V4) {
             addFallbackUpstream(candidates, network, value, score);
         }
-        for (String value : FALLBACK_DNS_V6) {
-            addFallbackUpstream(candidates, network, value, score);
+        if (hasGlobalIpv6) {
+            for (String value : FALLBACK_DNS_V6) {
+                addFallbackUpstream(candidates, network, value, score - 15);
+            }
         }
     }
 
@@ -739,11 +818,11 @@ public class BlockerVpnService extends VpnService {
         return dns == null || dns.dns == null ? null : dns.dns.getHostAddress();
     }
 
-    private void readLoop() {
+    private void readLoop(Session sessionNow) {
         byte[] packet = new byte[32767];
         try {
-            while (running) {
-                int length = input.read(packet);
+            while (running && session == sessionNow) {
+                int length = sessionNow.in.read(packet);
                 if (length < 0) break;
                 if (length == 0) {
                     // Alguns kernels retornam 0 sem bloquear quando não há pacote.
@@ -756,18 +835,17 @@ public class BlockerVpnService extends VpnService {
                     }
                     continue;
                 }
-                byte[] response = handlePacket(packet, length);
-                if (response != null) {
-                    output.write(response);
-                }
+                dispatch(sessionNow, Arrays.copyOf(packet, length));
             }
         } catch (IOException e) {
-            if (running && !stopping) {
+            if (session == sessionNow && running && !stopping) {
                 Log.e(TAG, "Leitura da VPN terminou", e);
                 lastError = "A VPN foi interrompida pelo Android.";
             }
         } finally {
-            if (running) {
+            // So a sessao que ainda esta no ar pode derrubar o servico. Um leitor
+            // antigo que acordou depois do restart nao pode fechar o tun novo.
+            if (session == sessionNow) {
                 running = false;
                 startedAt = 0;
                 closeTun();
@@ -779,6 +857,56 @@ public class BlockerVpnService extends VpnService {
                 stopSelf();
             }
         }
+    }
+
+    /**
+     * Uma consulta travada no servidor DNS nao pode segurar as outras: todo o DNS
+     * do aparelho passa por aqui. Com um pool pequeno o leitor continua lendo o
+     * tun e a fila nao cresce sem limite.
+     */
+    private void dispatch(Session sessionNow, byte[] packet) {
+        ExecutorService pool = workers;
+        if (pool == null) {
+            answer(sessionNow, packet);
+            return;
+        }
+        try {
+            pool.execute(() -> answer(sessionNow, packet));
+        } catch (RejectedExecutionException full) {
+            // Fila cheia: o cliente repete a consulta. Empilhar so aumentaria a
+            // memoria e o atraso de quem ja esta travado.
+        }
+    }
+
+    private void answer(Session sessionNow, byte[] packet) {
+        try {
+            byte[] response = handlePacket(packet, packet.length);
+            if (response == null || session != sessionNow) return;
+            synchronized (sessionNow.writeLock) {
+                sessionNow.out.write(response);
+            }
+        } catch (IOException ignored) {
+            // Sessao encerrando: o proximo pacote ja usa o tun novo.
+        } catch (Exception e) {
+            Log.w(TAG, "Falha ao responder consulta DNS", e);
+        }
+    }
+
+    private void startWorkers() {
+        if (workers != null) return;
+        ThreadFactory factory = runnable -> {
+            Thread thread = new Thread(runnable, "snoop-dns-worker");
+            thread.setDaemon(true);
+            return thread;
+        };
+        workers = new ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(128), factory);
+    }
+
+    private void stopWorkers() {
+        ExecutorService pool = workers;
+        workers = null;
+        if (pool != null) pool.shutdownNow();
     }
 
     private byte[] handlePacket(byte[] packet, int length) {
@@ -1053,43 +1181,43 @@ public class BlockerVpnService extends VpnService {
  }
  if (candidates.isEmpty()) return null;
 
- long now = SystemClock.elapsedRealtime();
- DnsUpstream preferred = upstreamDns;
- boolean preferredCooling = preferred != null
- && preferred == failedUpstream
- && now - failedUpstreamAt < UPSTREAM_FAILURE_BACKOFF_MS;
- int attempts = 0;
- if (preferred != null && !preferredCooling) {
- byte[] answer = queryUpstream(query, preferred, 1200);
- if (answer != null) {
- upstreamDns = preferred;
- failedUpstream = null;
- return answer;
- }
- failedUpstream = preferred;
- failedUpstreamAt = SystemClock.elapsedRealtime();
- attempts++;
- }
+        long now = SystemClock.elapsedRealtime();
+        DnsUpstream preferred = upstreamDns;
+        boolean preferredCooling = preferred != null
+                && preferred == failedUpstream
+                && now - failedUpstreamAt < UPSTREAM_FAILURE_BACKOFF_MS;
+        int attempts = 0;
+        if (preferred != null && !preferredCooling) {
+            byte[] answer = queryUpstream(query, preferred, UPSTREAM_TIMEOUT_MS);
+            if (answer != null) {
+                upstreamDns = preferred;
+                failedUpstream = null;
+                return answer;
+            }
+            failedUpstream = preferred;
+            failedUpstreamAt = SystemClock.elapsedRealtime();
+            attempts++;
+        }
 
- for (DnsUpstream candidate : candidates) {
- if (candidate == preferred) continue;
- if (candidate == failedUpstream
- && now - failedUpstreamAt < UPSTREAM_FAILURE_BACKOFF_MS) {
- continue;
- }
- byte[] answer = queryUpstream(query, candidate, 900);
- if (answer != null) {
- upstreamDns = candidate;
- failedUpstream = null;
- return answer;
- }
- failedUpstream = candidate;
- failedUpstreamAt = now;
- attempts++;
- if (attempts >= 4) break;
- }
- return null;
- }
+        for (DnsUpstream candidate : candidates) {
+            if (candidate == preferred) continue;
+            if (candidate == failedUpstream
+                    && now - failedUpstreamAt < UPSTREAM_FAILURE_BACKOFF_MS) {
+                continue;
+            }
+            byte[] answer = queryUpstream(query, candidate, UPSTREAM_FALLBACK_TIMEOUT_MS);
+            if (answer != null) {
+                upstreamDns = candidate;
+                failedUpstream = null;
+                return answer;
+            }
+            failedUpstream = candidate;
+            failedUpstreamAt = now;
+            attempts++;
+            if (attempts >= 3) break;
+        }
+        return null;
+    }
 
  private byte[] queryUpstream(byte[] query, DnsUpstream candidate, int timeoutMs) {
         if (candidate == null || candidate.dns == null) return null;
@@ -1097,17 +1225,13 @@ public class BlockerVpnService extends VpnService {
         try {
             socket = openDnsSocket(candidate);
             if (socket == null) return null;
+            // O socket protegido sai pela rede padrao do aparelho, exatamente como o
+            // resolvedor do sistema. Fixar em uma rede especifica (bindSocket) falha
+            // com EPERM em parte dos aparelhos quando ja existe VPN ativa; antes isso
+            // abortava a consulta e derrubava o DNS de TODOS os dominios liberados.
             if (!protect(socket)) {
                 Log.w(TAG, "Não foi possível proteger o socket de DNS");
                 return null;
-            }
-            if (candidate.network != null) {
-                try {
-                    candidate.network.bindSocket(socket);
-                } catch (Exception e) {
-                    Log.w(TAG, "Não foi possível fixar o DNS na rede " + candidate.network, e);
-                    return null;
-                }
             }
             socket.setSoTimeout(timeoutMs);
             DatagramPacket request = new DatagramPacket(query, query.length, candidate.dns, 53);
@@ -1383,21 +1507,32 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void closeTun() {
-        try {
-            if (input != null) input.close();
-        } catch (IOException ignored) {
+        // Zera a sessao antes de fechar: qualquer resposta que ainda esteja
+        // rodando no pool ve session != sessionNow e nao escreve no tun morto.
+        Session current = session;
+        session = null;
+        if (current != null) {
+            try {
+                current.in.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                current.out.close();
+            } catch (IOException ignored) {
+            }
+            try {
+                current.tun.close();
+            } catch (IOException ignored) {
+            }
         }
-        try {
-            if (output != null) output.close();
-        } catch (IOException ignored) {
-        }
-        try {
-            if (tun != null) tun.close();
-        } catch (IOException ignored) {
-        }
-        input = null;
-        output = null;
+        ParcelFileDescriptor pending = tun;
         tun = null;
+        if (pending != null) {
+            try {
+                pending.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     @Override
@@ -1414,6 +1549,7 @@ public class BlockerVpnService extends VpnService {
     @Override
     public void onDestroy() {
         stopVpn();
+        stopWorkers();
         super.onDestroy();
     }
 

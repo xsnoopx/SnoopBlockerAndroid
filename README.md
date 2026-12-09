@@ -2,6 +2,46 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
+## Release 1.0.12
+
+- APK assinado: `dist/SnoopBlocker-1.0.12.apk`
+- Tamanho: `1.569.240` bytes (aprox. 1,50 MB)
+- SHA-256: `33B19818531A92A492332CACFDCA88FE0E5D89D90323491C9D77C0A76B792197`
+- Pacote: `com.xsnoopx.snoopblocker`
+- Versão: `1.0.12` (versionCode `20`)
+- Android mínimo: 8.0 (API 26)
+- Alvo: Android 15 (API 35)
+- Assinatura: release RSA-4096, certificado `CN=Snoop Apps, OU=Snoop Gallery`
+- SHA-256 do certificado: `04:5B:B8:C3:67:6A:3D:27:A2:51:85:12:8D:4D:4B:FE:0D:17:49:87:AC:F4:F2:35:ED:34:8E:1B:81:08:88:4B`
+
+Página do app: <https://snoop-apps.pages.dev/#apps>  
+Release no GitHub: <https://github.com/xsnoopx/SnoopBlockerAndroid/releases/tag/v1.0.12>
+
+## Novidades da 1.0.12
+
+### O bloqueio parava de valer e o aparelho esquentava
+
+Relato: ao liberar alguns apps da VPN, o bloqueio parava de funcionar; só voltava ao desligar e religar a proteção. O celular também esquentava.
+
+A lista de apps reinicia a sessão da VPN por dentro. Era nesse reinício que apareciam dois defeitos:
+
+1. **A consulta de DNS era abortada por EPERM.** O encaminhamento fazia `protect(socket)` e, em seguida, `Network.bindSocket(socket)` na rede escolhida. Em parte dos aparelhos esse bind falha com `EPERM` quando já existe VPN ativa, e o código tratava a falha como "servidor mudo": a consulta morria ali, sem nem sair para a rede. Resultado: os domínios da lista continuavam bloqueados, mas **todo o resto deixava de resolver**. Página que não abre, app que fica tentando de novo (e esquentando) e navegador que cai no próprio resolvedor — exatamente a sensação de "o bloqueio parou de funcionar". Agora o socket só é protegido, que é o suficiente: ele sai pela rede padrão do aparelho, como o resolvedor do sistema. Nenhuma consulta depende mais do bind.
+2. **O leitor antigo fechava o túnel novo.** Cada sessão gravava em campos mutáveis (`input`/`output`/`tun`) que a thread de leitura relia a cada pacote. A thread antiga ficava presa no `read()` até o `closeTun()`; quando o restart era rápido, ela acordava depois, caía no `finally` e executava a limpeza **da sessão nova**: fechava o túnel recém-criado e chamava `stopForeground`/`stopSelf`. A tela continuava "Protegido" e o `tun0` continuava de pé, mas nada passava pelo bloqueador até reiniciar tudo. Agora cada estabelecimento cria uma `Session` imutável (fd, streams e id); o leitor só lê, escreve e limpa se `session == sessionNow`. Sessão velha que acorda tarde não toca em mais nada.
+
+### DNS mais firme e menos CPU
+
+- As consultas passam a ser tratadas por um pool de 2 a 4 threads (fila de 128). Antes uma única thread lia o túnel e esperava o servidor DNS responder: uma consulta lenta segurava todas as outras e a fila do túnel enchia. Fila cheia agora descarta o pacote (o cliente repete) em vez de travar o resto.
+- O DNS IPv6 da rede só entra na lista quando a rede tem endereço IPv6 global, e entra com pontuação menor. Um servidor `fec0::` inalcançável deixava de ser o preferido e de custar 1,2 s por consulta.
+- O servidor que falhou continua marcado por 30 s mesmo quando o Android avisa que a rede mudou; antes cada aviso zerava o marcador e a próxima consulta pagava o mesmo timeout de novo.
+- Endereços repetidos de redes diferentes são deduplicados, e os timeouts subiram para 1,5 s (preferido) e 1,2 s (reservas).
+
+### Testado
+
+- Emulador Android 14, APK de release instalado do zero: com o Chrome em **APPS FORA DA VPN**, `ping doubleclick.net` continua sem resposta e `example.com` continua resolvendo (o resto do aparelho segue protegido; o Chrome, por estar liberado, não é filtrado — é o comportamento pedido na lista).
+- Oito `ACTION_RESTART` seguidos, com ping em paralelo: `tun0` não cai, o PID não muda e o bloqueio continua valendo depois da sequência.
+- Simulação da falha de bind: com dados móveis como rede ativa (caso em que o `bindSocket` dava `EPERM`), a resolução voltou a funcionar e nenhum `Não foi possível fixar o DNS` aparece mais no log.
+- CPU do app parado: 0,0%.
+
 ## Release 1.0.11
 
 - APK assinado: `dist/SnoopBlocker-1.0.11.apk`
