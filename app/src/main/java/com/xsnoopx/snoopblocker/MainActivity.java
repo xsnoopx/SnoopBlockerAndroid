@@ -745,7 +745,7 @@ public class MainActivity extends Activity {
         TextView domainsLabel = text("DOMÍNIOS NA LISTA", 9, MUTED, true);
         domainsLabel.setLetterSpacing(0.08f);
         domainsCard.addView(domainsLabel);
-        domainedValue = text(NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(206534), 30, TEXT, true);
+        domainedValue = text(NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(206535), 30, TEXT, true);
         domainedValue.setPadding(0, dp(5), 0, 0);
         domainsCard.addView(domainedValue);
 
@@ -2006,13 +2006,6 @@ public class MainActivity extends Activity {
         // Com a lista "APPS NA VPN" preenchida, o proprio Snoop fica fora do tunel
         // e o teste resolveria o dominio de anuncio por fora, acusando falso
         // negativo. Nesse caso o teste so vale para os apps marcados.
-        if (BlockerVpnService.exemptApps().contains(getPackageName())
-                || loadExemptApps().contains(getPackageName())) {
-            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
-                    "este app está fora da VPN: o teste só vale nos apps filtrados",
-                    Color.parseColor("#FFD7B0"));
-            return;
-        }
         if (!BlockerVpnService.selectedApps().isEmpty()
                 && !BlockerVpnService.selectedApps().contains(getPackageName())) {
             setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",

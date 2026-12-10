@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.LinkAddress;
@@ -667,21 +668,41 @@ public class BlockerVpnService extends VpnService {
         Set<String> exempt = exemptApps;
         Set<String> allowed = selectedApps;
         if (!exempt.isEmpty()) {
+            // Nao usa addDisallowedApplication: em aparelhos reais, liberar um
+            // app assim fez o DNS de todos os apps passar por fora da VPN.
+            // Em vez disso, inclui na VPN todos os apps com icone no launcher
+            // menos os liberados (mesmo caminho da lista de inclusao, que
+            // funciona). Apps instalados depois entram no proximo reinicio.
             int applied = 0;
-            for (String packageName : exempt) {
-                if (getPackageName().equals(packageName)) continue;
+            HashSet<String> included = new HashSet<>();
+            Intent launcher = new Intent(Intent.ACTION_MAIN);
+            launcher.addCategory(Intent.CATEGORY_LAUNCHER);
+            List<ResolveInfo> resolved = getPackageManager().queryIntentActivities(launcher, 0);
+            for (ResolveInfo info : resolved) {
+                if (info.activityInfo == null) continue;
+                String packageName = info.activityInfo.packageName;
+                if (packageName == null || exempt.contains(packageName)
+                        || !included.add(packageName)) continue;
                 try {
-                    builder.addDisallowedApplication(packageName);
+                    builder.addAllowedApplication(packageName);
                     applied++;
                 } catch (PackageManager.NameNotFoundException e) {
-                    Log.w(TAG, "App liberado nao esta instalado");
+                    Log.w(TAG, "App nao esta instalado");
                 }
             }
-            try {
-                builder.addDisallowedApplication(getPackageName());
-            } catch (PackageManager.NameNotFoundException ignored) {
+            if (!exempt.contains(getPackageName()) && included.add(getPackageName())) {
+                try {
+                    builder.addAllowedApplication(getPackageName());
+                    applied++;
+                } catch (PackageManager.NameNotFoundException ignored) {
+                }
             }
-            Log.i(TAG, "Apps fora da VPN: " + applied + " de " + exempt.size() + " liberado(s)");
+            Log.i(TAG, "Apps na VPN: " + applied + " (todos menos "
+                    + exempt.size() + " liberado(s))");
+            if (applied == 0) {
+                throw new AppSelectionException(
+                        "Nenhum app para filtrar; protecao nao iniciada.");
+            }
             return;
         }
         if (!allowed.isEmpty()) {
@@ -702,10 +723,7 @@ public class BlockerVpnService extends VpnService {
             }
             return;
         }
-        try {
-            builder.addDisallowedApplication(getPackageName());
-        } catch (PackageManager.NameNotFoundException ignored) {
-        }
+        // Idem: o proprio app dentro da VPN para o teste de bloqueio valer.
         Log.i(TAG, "Apps na VPN: todos");
     }
 
