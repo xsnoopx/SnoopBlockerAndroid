@@ -77,8 +77,8 @@ public class BlockerVpnService extends VpnService {
     /** Apps liberados da VPN: o DNS deles nao passa pelo bloqueador. */
     public static final String KEY_APPS_EXEMPT = "vpn_apps_exempt";
     public static final String KEY_AUTO_START = "auto_start";
-    /** Ligado: consultas liberadas vao primeiro ao AdGuard DNS publico. */
-    public static final String KEY_REINFORCED_DNS = "reinforced_dns_adguard";
+    /** Ligado: consultas liberadas vao primeiro ao resolvedor publico de filtragem. */
+    public static final String KEY_REINFORCED_DNS = "reinforced_dns";
     public static final String EXTRA_KEEP_AUTO_START = "keep_auto_start";
     public static final String EXTRA_FROM_BOOT = "from_boot";
     public static final String CHANNEL_ID = "snoop_blocker_vpn";
@@ -98,10 +98,10 @@ public class BlockerVpnService extends VpnService {
     private static final String[] FALLBACK_DNS_V6 = {
         "2606:4700:4700::1111", "2001:4860:4860::8888"
     };
-    // Mesma familia do DNS privado dns.adguard-dns.com, mas por IP: o nome do
+    // Resolvedor publico de filtragem acessado por IP: o nome do
     // provedor pode estar na lista anti-DoH e nao pode ser necessario aqui.
-    private static final String[] ADGUARD_DNS_V4 = {"94.140.14.14", "94.140.15.15"};
-    private static final String[] ADGUARD_DNS_V6 = {
+    private static final String[] REINFORCED_DNS_V4 = {"94.140.14.14", "94.140.15.15"};
+    private static final String[] REINFORCED_DNS_V6 = {
         "2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"
     };
     private static final String VIRTUAL_DNS_V4 = "10.111.222.1";
@@ -648,7 +648,7 @@ public class BlockerVpnService extends VpnService {
     private void loadBlocklist() throws IOException {
         HashSet<String> domains = new HashSet<>(220000);
         loadDomainsAsset(domains, "snoop-dns.txt");
-        // Suplemento pequeno e revisavel: hosts moveis/Google e endpoints DoH
+        // Suplemento pequeno e revisavel: hosts moveis de anuncios e endpoints DoH
         // conhecidos que faltavam na lista principal. Nao bloqueia google.com
         // nem googleapis.com inteiros, so subdominios especificos.
         loadDomainsAsset(domains, "snoop-dns-extra.txt");
@@ -804,9 +804,9 @@ public class BlockerVpnService extends VpnService {
 
         if (reinforcedDnsEnabled() && hasInternetNetwork) {
             // Modo reforcado: a lista local bloqueia primeiro; o que ela libera
-            // vai ao AdGuard, que filtra o que a lista estatica nao conhece.
+            // vai ao resolvedor de filtragem, que filtra o que a lista estatica nao conhece.
             // DNS da rede e reservas publicas continuam depois, como fallback.
-            addAdGuardUpstreams(candidates, active, hasAnyGlobalIpv6,
+            addReinforcedUpstreams(candidates, active, hasAnyGlobalIpv6,
                     hasAnyGlobalIpv6 && !hasAnyIpv4);
         }
 
@@ -835,29 +835,29 @@ public class BlockerVpnService extends VpnService {
         return prefs == null || prefs.getBoolean(KEY_REINFORCED_DNS, true);
     }
 
-    private static void addAdGuardUpstreams(List<DnsUpstream> candidates, Network network,
+    private static void addReinforcedUpstreams(List<DnsUpstream> candidates, Network network,
             boolean hasGlobalIpv6, boolean preferIpv6) {
         int score = 3000;
         if (preferIpv6) {
-            for (String value : ADGUARD_DNS_V6) {
+            for (String value : REINFORCED_DNS_V6) {
                 addUpstreamAddress(candidates, network, value, score--, true);
             }
         }
-        for (String value : ADGUARD_DNS_V4) {
+        for (String value : REINFORCED_DNS_V4) {
             addUpstreamAddress(candidates, network, value, score--, true);
         }
         if (hasGlobalIpv6 && !preferIpv6) {
-            for (String value : ADGUARD_DNS_V6) {
+            for (String value : REINFORCED_DNS_V6) {
                 addUpstreamAddress(candidates, network, value, score--, true);
             }
         }
     }
 
     private static void addUpstreamAddress(List<DnsUpstream> candidates, Network network,
-            String value, int score, boolean adguard) {
+            String value, int score, boolean reinforced) {
         try {
             addUpstreamCandidate(candidates, network, InetAddress.getByName(value),
-                    score, adguard);
+                    score, reinforced);
         } catch (Exception ignored) {
             // Um aparelho sem IPv6 simplesmente nao usa o servidor IPv6.
         }
@@ -886,7 +886,7 @@ public class BlockerVpnService extends VpnService {
     }
 
     private static void addUpstreamCandidate(List<DnsUpstream> candidates,
-            Network network, InetAddress address, int score, boolean adguard) {
+            Network network, InetAddress address, int score, boolean reinforced) {
         // O socket de encaminhamento sai pela rede padrao, entao o mesmo endereco
         // vindo de duas redes seria tentado duas vezes com dois timeouts.
         for (DnsUpstream existing : candidates) {
@@ -898,7 +898,7 @@ public class BlockerVpnService extends VpnService {
                 return;
             }
         }
-        candidates.add(new DnsUpstream(network, address, score, adguard));
+        candidates.add(new DnsUpstream(network, address, score, reinforced));
     }
 
     private static void addFallbackUpstreams(List<DnsUpstream> candidates,
@@ -933,8 +933,8 @@ public class BlockerVpnService extends VpnService {
     }
  private static String labelFor(DnsUpstream dns) {
         if (dns == null || dns.dns == null) return null;
-        return dns.adguard
-                ? "AdGuard " + dns.dns.getHostAddress()
+        return dns.reinforced
+                ? "Reforcado " + dns.dns.getHostAddress()
                 : dns.dns.getHostAddress();
     }
 
@@ -1359,7 +1359,7 @@ public class BlockerVpnService extends VpnService {
      * Procura CNAME/DNAME bloqueado na secao de respostas. Parser defensivo:
      * limites de contagem e de tamanho, compressao com teto de saltos e
      * deteccao de loop. Resposta malformada retorna null (entrega o upstream,
-     * que no modo reforcado ja e o AdGuard) em vez de derrubar a resolucao.
+     * que no modo reforcado ja e o resolvedor de filtragem) em vez de derrubar a resolucao.
      */
     private String blockedCnameTarget(byte[] query, byte[] response) {
         if (query.length < 2 || response.length < 12) return null;
@@ -1869,13 +1869,13 @@ public class BlockerVpnService extends VpnService {
         final Network network;
         final InetAddress dns;
         final int score;
-        final boolean adguard;
+        final boolean reinforced;
 
-        DnsUpstream(Network network, InetAddress dns, int score, boolean adguard) {
+        DnsUpstream(Network network, InetAddress dns, int score, boolean reinforced) {
             this.network = network;
             this.dns = dns;
             this.score = score;
-            this.adguard = adguard;
+            this.reinforced = reinforced;
         }
     }
 

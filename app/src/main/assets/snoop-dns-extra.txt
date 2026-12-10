@@ -1,4 +1,4 @@
-# Suplemento da 1.0.13: hosts moveis/Google que faltavam na lista principal.
+# Suplemento da 1.0.13: hosts moveis de anuncios que faltavam na lista principal.
 # Sao subdominios especificos; google.com e googleapis.com nao sao bloqueados.
 ads.google.com
 adsense.googleapis.com

@@ -32,10 +32,10 @@ os subdomínios.
 
 | Conjunto | Antes | Depois | Observação |
 | --- | ---: | ---: | --- |
-| d3Host popular hosts | 116/131 (88,55%) | 131/131 (100%) | Lacunas eram principalmente telemetria OEM/Yahoo/Pinterest/Apple/Samsung/Xiaomi/Realme. |
+| d3Host popular hosts | 116/131 (88,55%) | 131/131 (100%) | Lacunas eram principalmente telemetria de fabricantes e serviços de busca/redes sociais. |
 | AdAway default blocklist | 5.258/6.540 (80,40%) | 6.534/6.540 (99,91%) | 6 hosts funcionais foram deixados de fora de propósito. |
 | Redes de anúncios curadas | 135/161 (83,85%) | 150/161 (93,17%) | Restantes incluem APIs/serviços amplos que não devem ser bloqueados por pai. |
-| Domínios essenciais amostrados | 0/73 bloqueados | 0/73 bloqueados | Google/Play/YouTube, WhatsApp, Meta, Netflix, Spotify, Steam, GitHub, bancos/Pix, gov.br, Shopee/Mercado Livre e notícias BR. |
+| Domínios essenciais amostrados | 0/73 bloqueados | 0/73 bloqueados | serviços de busca, loja de apps, vídeo, mensagens, redes sociais, streaming, música, jogos, código, bancos/Pix, governo, comércio e notícias BR. |
 
 Hosts do benchmark AdAway deixados de fora por risco de quebra funcional:
 `auth.follow-apps.com`, `entitlements.jwplayer.com`,
@@ -51,8 +51,9 @@ Hosts do benchmark AdAway deixados de fora por risco de quebra funcional:
   foram tratadas como domínios individuais, sem reproduzir a lista.
   Fonte: https://github.com/d3ward/toolz
 - Listas GPL/CC BY-NC-SA de terceiros não foram copiadas para o projeto.
-- AdGuard DNS foi consultado pontualmente como referência de comportamento;
-  o modo reforçado do app usa o resolvedor, não uma cópia da lista deles.
+- Um resolvedor público de filtragem foi consultado pontualmente como
+  referência de comportamento; o modo reforçado usa o resolvedor, não uma
+  cópia da lista dele.
 
 ## Limites conhecidos do bloqueio por DNS
 
