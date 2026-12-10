@@ -9,13 +9,12 @@ import android.util.Log;
 
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -28,6 +27,10 @@ public final class UpdateManager {
     public static final String KEY_AUTO_UPDATE = "auto_update";
     public static final String KEY_LAST_CHECK = "last_update_check";
     public static final long CHECK_INTERVAL_MS = 12L * 60L * 60L * 1000L;
+    private static final String UPDATE_HOST = "snoop-apps.pages.dev";
+    private static final int MAX_JSON_BYTES = 256 * 1024;
+    private static final long MAX_APK_BYTES = 64L * 1024L * 1024L;
+    private static final Object LOCK = new Object();
 
     private UpdateManager() {}
 
@@ -57,6 +60,12 @@ public final class UpdateManager {
     }
 
     public static UpdateInfo fetch(Context context) throws Exception {
+        synchronized (LOCK) {
+            return fetchLocked(context);
+        }
+    }
+
+    private static UpdateInfo fetchLocked(Context context) throws Exception {
         HttpURLConnection connection = null;
         try {
             URL url = new URL(UPDATE_URL);
@@ -65,10 +74,14 @@ public final class UpdateManager {
             connection.setReadTimeout(15000);
             connection.setRequestProperty("User-Agent", "SnoopBlocker/" + BuildConfig.VERSION_NAME);
             connection.setRequestProperty("Cache-Control", "no-cache");
+            connection.setInstanceFollowRedirects(false);
             int status = connection.getResponseCode();
             if (status < 200 || status >= 300) {
                 throw new IOException("Servidor de atualização respondeu " + status);
             }
+            validateUpdateUrl(connection.getURL().toString());
+            long jsonLength = connection.getContentLengthLong();
+            if (jsonLength > MAX_JSON_BYTES) throw new IOException("Resposta de atualização grande demais.");
             String body = readAll(connection.getInputStream());
             JSONObject root = new JSONObject(body);
             JSONObject apps = root.getJSONObject("apps");
@@ -82,9 +95,25 @@ public final class UpdateManager {
             long size = android.optLong("size", 0L);
             String sha256 = android.optString("sha256", "").toLowerCase();
             String notes = android.optString("notes", "");
-            if (apkUrl.isEmpty()) throw new IOException("URL do APK ausente.");
-            if (sha256.length() != 64) throw new IOException("SHA-256 da atualização inválido.");
-            if (fileName.isEmpty()) fileName = "SnoopBlocker-" + versionName + ".apk";
+            validateUpdateUrl(apkUrl);
+            if (versionCode <= 0 || versionCode > 2000000000) {
+                throw new IOException("Código de versão inválido.");
+            }
+            if (versionName.isEmpty() || versionName.length() > 64
+                    || versionName.contains("/") || versionName.contains("\\")) {
+                throw new IOException("Nome de versão inválido.");
+            }
+            if (size <= 0 || size > MAX_APK_BYTES) {
+                throw new IOException("Tamanho da atualização inválido.");
+            }
+            if (!sha256.matches("[0-9a-f]{64}")) {
+                throw new IOException("SHA-256 da atualização inválido.");
+            }
+            fileName = new File(fileName).getName();
+            if (fileName.isEmpty() || !fileName.toLowerCase().endsWith(".apk")) {
+                fileName = "SnoopBlocker-" + versionName + ".apk";
+            }
+            if (notes.length() > 2000) notes = notes.substring(0, 2000);
             return new UpdateInfo(versionCode, versionName, apkUrl, fileName, size, sha256, notes);
         } finally {
             if (connection != null) connection.disconnect();
@@ -92,25 +121,56 @@ public final class UpdateManager {
     }
 
     public static File download(Context context, UpdateInfo info, Progress progress) throws Exception {
+        synchronized (LOCK) {
+            return downloadLocked(context, info, progress);
+        }
+    }
+
+    private static File downloadLocked(Context context, UpdateInfo info, Progress progress) throws Exception {
         File dir = new File(context.getCacheDir(), "updates");
         if (!dir.exists() && !dir.mkdirs()) throw new IOException("Não foi possível criar a pasta de atualização.");
         String safeName = new File(info.fileName).getName();
         if (!safeName.toLowerCase().endsWith(".apk")) safeName = "SnoopBlocker-update.apk";
         File target = new File(dir, safeName);
         File partial = new File(dir, safeName + ".part");
+        validateUpdateUrl(info.url);
+        if (info.size <= 0 || info.size > MAX_APK_BYTES
+                || info.sha256 == null || !info.sha256.toLowerCase().matches("[0-9a-f]{64}")) {
+            throw new IOException("Dados da atualização inválidos.");
+        }
         HttpURLConnection connection = null;
         try {
-            URL url = new URL(info.url);
-            connection = (HttpURLConnection) url.openConnection();
-            connection.setConnectTimeout(15000);
-            connection.setReadTimeout(30000);
-            connection.setInstanceFollowRedirects(true);
-            connection.setRequestProperty("User-Agent", "SnoopBlocker/" + BuildConfig.VERSION_NAME);
-            int status = connection.getResponseCode();
-            if (status < 200 || status >= 300) {
+            String currentUrl = info.url;
+            int status = 0;
+            for (int redirect = 0; redirect <= 5; redirect++) {
+                validateUpdateUrl(currentUrl);
+                connection = (HttpURLConnection) new URL(currentUrl).openConnection();
+                connection.setConnectTimeout(15000);
+                connection.setReadTimeout(30000);
+                connection.setInstanceFollowRedirects(false);
+                connection.setRequestProperty("User-Agent", "SnoopBlocker/" + BuildConfig.VERSION_NAME);
+                status = connection.getResponseCode();
+                if (status >= 300 && status < 400) {
+                    String location = connection.getHeaderField("Location");
+                    connection.disconnect();
+                    connection = null;
+                    if (location == null || redirect == 5) {
+                        throw new IOException("Redirecionamento de download inválido.");
+                    }
+                    currentUrl = new URL(new URL(currentUrl), location).toString();
+                    continue;
+                }
+                break;
+            }
+            if (connection == null || status < 200 || status >= 300) {
                 throw new IOException("Download respondeu " + status);
             }
+            validateUpdateUrl(connection.getURL().toString());
             long total = connection.getContentLengthLong();
+            if (total > MAX_APK_BYTES || (total > 0 && total != info.size)) {
+                throw new IOException("Tamanho do download não confere.");
+            }
+            total = info.size;
             long downloaded = 0L;
             byte[] buffer = new byte[16384];
             try (InputStream input = connection.getInputStream();
@@ -119,11 +179,16 @@ public final class UpdateManager {
                 while ((read = input.read(buffer)) != -1) {
                     output.write(buffer, 0, read);
                     downloaded += read;
+                    if (downloaded > info.size || downloaded > MAX_APK_BYTES) {
+                        throw new IOException("Download maior que o esperado.");
+                    }
                     if (progress != null) progress.onProgress(downloaded, total);
                 }
                 output.flush();
             }
-            if (downloaded <= 0) throw new IOException("O APK baixado está vazio.");
+            if (downloaded != info.size) {
+                throw new IOException("Tamanho do APK baixado não confere.");
+            }
             String actual = sha256(partial);
             if (!actual.equalsIgnoreCase(info.sha256)) {
                 throw new IOException("SHA-256 não confere. O arquivo foi descartado.");
@@ -152,7 +217,11 @@ public final class UpdateManager {
             intent.setData(Uri.parse("package:" + context.getPackageName()));
             context.startActivity(intent);
         } catch (Exception e) {
-            context.startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+            try {
+                context.startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
+            } catch (Exception ignored) {
+                Log.w(TAG, "Não foi possível abrir as configurações de instalação", ignored);
+            }
         }
     }
 
@@ -166,14 +235,28 @@ public final class UpdateManager {
         context.startActivity(intent);
     }
 
-    private static String readAll(InputStream input) throws IOException {
-        StringBuilder builder = new StringBuilder();
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(input, StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = reader.readLine()) != null) builder.append(line).append('\n');
+    private static void validateUpdateUrl(String value) throws IOException {
+        if (value == null || value.isEmpty()) throw new IOException("URL de atualização ausente.");
+        URL url = new URL(value);
+        if (!"https".equalsIgnoreCase(url.getProtocol())
+                || !UPDATE_HOST.equalsIgnoreCase(url.getHost())
+                || url.getUserInfo() != null
+                || (url.getPort() != -1 && url.getPort() != 443)) {
+            throw new IOException("URL de atualização não permitida.");
         }
-        return builder.toString();
+    }
+
+    private static String readAll(InputStream input) throws IOException {
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            if (output.size() + read > MAX_JSON_BYTES) {
+                throw new IOException("Resposta de atualização grande demais.");
+            }
+            output.write(buffer, 0, read);
+        }
+        return output.toString(StandardCharsets.UTF_8.name());
     }
 
     private static String sha256(File file) throws Exception {

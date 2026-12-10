@@ -14,6 +14,7 @@ import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -52,12 +53,10 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.io.OutputStreamWriter;
 import java.net.IDN;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -81,6 +80,10 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 1004;
     private static final String STATE_OPTIONS_EXPANDED = "options_expanded";
     private static final String KEY_BATTERY_PROMPTED = "battery_prompt_shown";
+    private static final String KEY_NOTIFICATIONS_ASKED = "notifications_asked";
+    private static final String KEY_PENDING_UPDATE_PATH = "pending_update_path";
+    private static final int MAX_BACKUP_BYTES = 1024 * 1024;
+    private static final int MAX_BACKUP_ITEMS = 10000;
 
     private static final int BG = Color.parseColor("#0E0A15");
     private static final int CARD = Color.parseColor("#191126");
@@ -144,13 +147,29 @@ public class MainActivity extends Activity {
     private boolean updateCheckRunning;
     private boolean updateDialogShowing;
     private File pendingUpdateFile;
+    private boolean wasRunningOnCreate;
+    private AlertDialog batteryDialog;
+    private AlertDialog updateDialog;
+    private final List<AlertDialog> activeDialogs = new ArrayList<>();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refreshTask = new Runnable() {
         @Override
         public void run() {
+            if (isFinishing() || isDestroyed()) return;
             refresh();
             handler.postDelayed(this, 800);
         }
+    };
+    private final Runnable batteryPromptTask = this::maybeShowBatteryPrompt;
+    private final Runnable restoreVpnTask = () -> {
+        if (isFinishing() || isDestroyed()) return;
+        if (wasRunningOnCreate && !BlockerVpnService.isRunning()
+                && !BlockerVpnService.isStarting() && !pendingStart) {
+            requestVpn();
+        }
+    };
+    private final Runnable updateCheckTask = () -> {
+        if (!isFinishing() && !isDestroyed()) maybeCheckForUpdates(true);
     };
 
     @Override
@@ -162,29 +181,27 @@ public class MainActivity extends Activity {
         if (savedInstanceState != null) {
             optionsExpanded = savedInstanceState.getBoolean(STATE_OPTIONS_EXPANDED, false);
         }
+        restorePendingUpdateFile();
         buildUi();
         // Se a proteção já estava ativa alguma vez, o app tenta religar sozinho ao abrir
         // (é o que recupera a VPN depois de uma atualização ou de o Android encerrar o serviço).
-        boolean wasRunning = prefs.getBoolean("running", false)
+        wasRunningOnCreate = prefs.getBoolean("running", false)
                 || prefs.getBoolean(BlockerVpnService.KEY_AUTO_START, false);
         boolean askedNotifications = maybeAskNotifications();
         if (!askedNotifications) {
-            handler.postDelayed(this::maybeShowBatteryPrompt, 650);
+            handler.postDelayed(batteryPromptTask, 650);
         }
         // O refresh periódico só roda enquanto a tela está visível (onResume).
         // Uma atualização do APK encerra o processo e a VPN. Se a proteção
         // estava ligada antes, restaure-a sem obrigar o usuário a tocar de novo.
-        handler.postDelayed(() -> {
-            if (wasRunning && !BlockerVpnService.isRunning() && !pendingStart) {
-                requestVpn();
-            }
-        }, 700);
-        handler.postDelayed(() -> maybeCheckForUpdates(true), 2400);
+        handler.postDelayed(restoreVpnTask, 700);
+        handler.postDelayed(updateCheckTask, 2400);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing() || isDestroyed()) return;
         handler.removeCallbacks(refreshTask);
         handler.post(refreshTask);
         refresh();
@@ -193,7 +210,7 @@ public class MainActivity extends Activity {
         BlockerVpnService.syncShortcut(this);
         if (pendingUpdateFile != null && UpdateManager.canInstall(this)) {
             File apk = pendingUpdateFile;
-            pendingUpdateFile = null;
+            setPendingUpdateFile(null);
             installUpdate(apk);
         }
     }
@@ -207,7 +224,66 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(refreshTask);
+        handler.removeCallbacks(batteryPromptTask);
+        handler.removeCallbacks(restoreVpnTask);
+        handler.removeCallbacks(updateCheckTask);
+        handler.removeCallbacks(restartVpnTask);
+        handler.removeCallbacksAndMessages(null);
+        for (AlertDialog dialog : new ArrayList<>(activeDialogs)) {
+            try {
+                dialog.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        activeDialogs.clear();
+        batteryDialog = null;
+        updateDialog = null;
+        batteryPromptShowing = false;
+        updateDialogShowing = false;
         super.onDestroy();
+    }
+
+    private AlertDialog showTrackedDialog(AlertDialog dialog) {
+        if (dialog == null || isFinishing() || isDestroyed()) return dialog;
+        activeDialogs.add(dialog);
+        dialog.setOnDismissListener(dismissed -> {
+            activeDialogs.remove(dialog);
+            if (dialog == batteryDialog) {
+                batteryDialog = null;
+                batteryPromptShowing = false;
+            }
+            if (dialog == updateDialog) {
+                updateDialog = null;
+                updateDialogShowing = false;
+            }
+        });
+        try {
+            dialog.show();
+        } catch (Exception ignored) {
+            activeDialogs.remove(dialog);
+        }
+        return dialog;
+    }
+
+    private void restorePendingUpdateFile() {
+        String path = prefs.getString(KEY_PENDING_UPDATE_PATH, null);
+        if (path == null || path.trim().isEmpty()) return;
+        File apk = new File(path);
+        if (apk.isFile()) {
+            pendingUpdateFile = apk;
+        } else {
+            prefs.edit().remove(KEY_PENDING_UPDATE_PATH).apply();
+        }
+    }
+
+    private void setPendingUpdateFile(File apk) {
+        pendingUpdateFile = apk;
+        if (prefs == null) return;
+        if (apk == null) {
+            prefs.edit().remove(KEY_PENDING_UPDATE_PATH).apply();
+        } else {
+            prefs.edit().putString(KEY_PENDING_UPDATE_PATH, apk.getAbsolutePath()).apply();
+        }
     }
 
     @Override
@@ -217,12 +293,19 @@ public class MainActivity extends Activity {
     }
 
     private boolean maybeAskNotifications() {
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT < 33
+                || checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                == PackageManager.PERMISSION_GRANTED) {
+            return false;
+        }
+        if (prefs.getBoolean(KEY_NOTIFICATIONS_ASKED, false)) return false;
+        prefs.edit().putBoolean(KEY_NOTIFICATIONS_ASKED, true).apply();
+        try {
             requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_NOTIFICATIONS);
             return true;
+        } catch (Exception ignored) {
+            return false;
         }
-        return false;
     }
 
     private boolean isIgnoringBatteryOptimizations() {
@@ -234,7 +317,6 @@ public class MainActivity extends Activity {
         if (batteryPromptShowing || isFinishing() || isDestroyed()) return;
         if (isIgnoringBatteryOptimizations()) return;
         if (prefs.getBoolean(KEY_BATTERY_PROMPTED, false)) return;
-        prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply();
         batteryPromptShowing = true;
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Bateria e segundo plano")
@@ -253,7 +335,19 @@ public class MainActivity extends Activity {
                 })
                 .create();
         dialog.setOnCancelListener(d -> batteryPromptShowing = false);
-        dialog.show();
+        batteryDialog = dialog;
+        try {
+            showTrackedDialog(dialog);
+            if (dialog.isShowing()) {
+                prefs.edit().putBoolean(KEY_BATTERY_PROMPTED, true).apply();
+            } else {
+                batteryPromptShowing = false;
+                batteryDialog = null;
+            }
+        } catch (Exception ignored) {
+            batteryPromptShowing = false;
+            batteryDialog = null;
+        }
     }
 
     private void requestBatteryExemption() {
@@ -312,7 +406,7 @@ public class MainActivity extends Activity {
     private TextView pill(String label, int background, int foreground) {
         TextView button = text(label, 13, foreground, true);
         button.setGravity(Gravity.CENTER);
-        button.setMinHeight(dp(44));
+        button.setMinHeight(dp(48));
         button.setPadding(dp(12), 0, dp(12), 0);
         button.setClickable(true);
         button.setFocusable(true);
@@ -326,7 +420,7 @@ public class MainActivity extends Activity {
     private TextView gradientPill(String label, int startColor, int endColor, int foreground) {
         TextView button = text(label, 13, foreground, true);
         button.setGravity(Gravity.CENTER);
-        button.setMinHeight(dp(44));
+        button.setMinHeight(dp(48));
         button.setPadding(dp(12), 0, dp(12), 0);
         button.setClickable(true);
         button.setFocusable(true);
@@ -421,7 +515,7 @@ public class MainActivity extends Activity {
 
         TextView discord = text("\uD83D\uDCAC Falar no Discord", 13, TEXT, true);
         discord.setGravity(Gravity.CENTER);
-        discord.setMinHeight(dp(44));
+        discord.setMinHeight(dp(48));
         discord.setPadding(dp(12), 0, dp(12), 0);
         GradientDrawable discordBg = new GradientDrawable();
         discordBg.setColor(Color.parseColor("#171021"));
@@ -438,11 +532,14 @@ public class MainActivity extends Activity {
     }
 
     private void copyPixCode() {
-        ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        if (clipboard != null) {
+        try {
+            ClipboardManager clipboard = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (clipboard == null) throw new IllegalStateException("Área de transferência indisponível.");
             clipboard.setPrimaryClip(ClipData.newPlainText("Pix Snoop App's", PIX_PAYLOAD));
+            Toast.makeText(this, "Código Pix copiado!", Toast.LENGTH_SHORT).show();
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Não foi possível copiar o código Pix.", Toast.LENGTH_LONG).show();
         }
-        Toast.makeText(this, "Código Pix copiado!", Toast.LENGTH_SHORT).show();
     }
 
     private void showPixQrDialog() {
@@ -469,19 +566,21 @@ public class MainActivity extends Activity {
         qrParams.setMargins(0, dp(14), 0, 0);
         content.addView(qr, qrParams);
 
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("QR Code Pix")
                 .setView(content)
-                .setPositiveButton("Copiar código Pix", (dialog, which) -> copyPixCode())
+                .setPositiveButton("Copiar código Pix", (d, which) -> copyPixCode())
                 .setNegativeButton("Fechar", null)
-                .show();
+                .create();
+        showTrackedDialog(dialog);
     }
 
     private void openDiscord() {
+        if (isFinishing() || isDestroyed()) return;
         try {
             startActivity(new Intent(Intent.ACTION_VIEW,
                     Uri.parse("https://discord.com/users/791789988315398165")));
-        } catch (ActivityNotFoundException e) {
+        } catch (Exception e) {
             Toast.makeText(this, "Não foi possível abrir o Discord.", Toast.LENGTH_SHORT).show();
         }
     }
@@ -668,15 +767,20 @@ public class MainActivity extends Activity {
         readerCard.addView(readerBody);
 
         TextView readerButton = pill("ABRIR O LEITOR", ACCENT, Color.parseColor("#160B24"));
+        readerButton.setContentDescription("Abrir o leitor");
         readerButton.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            startActivity(new Intent(this, ReaderActivity.class));
+            try {
+                startActivity(new Intent(this, ReaderActivity.class));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "Não foi possível abrir o leitor.", Toast.LENGTH_LONG).show();
+            }
         });
         readerCard.addView(readerButton, matchWrap());
 
         optionsToggle = text(optionsExpanded ? "OCULTAR OPÇÕES" : "MOSTRAR + OPÇÕES", 12, ACCENT, true);
         optionsToggle.setGravity(Gravity.CENTER);
-        optionsToggle.setMinHeight(dp(46));
+        optionsToggle.setMinHeight(dp(48));
         optionsToggle.setPadding(dp(12), 0, dp(12), 0);
         optionsToggle.setClickable(true);
         optionsToggle.setFocusable(true);
@@ -1056,33 +1160,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    private static final class AppPickerItem {
+        final String packageName;
+        final String label;
+        final Drawable icon;
+
+        AppPickerItem(String packageName, String label, Drawable icon) {
+            this.packageName = packageName;
+            this.label = label;
+            this.icon = icon;
+        }
+    }
+
     private void showAppPicker(boolean exempt) {
-        PackageManager pm = getPackageManager();
-        Intent launcherIntent = new Intent(Intent.ACTION_MAIN);
-        launcherIntent.addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> resolved = pm.queryIntentActivities(launcherIntent, 0);
-
-        Map<String, ResolveInfo> unique = new LinkedHashMap<>();
-        for (ResolveInfo info : resolved) {
-            if (info.activityInfo == null) continue;
-            String packageName = info.activityInfo.packageName;
-            if (!getPackageName().equals(packageName) && !unique.containsKey(packageName)) {
-                unique.put(packageName, info);
-            }
-        }
-        List<ResolveInfo> apps = new ArrayList<>(unique.values());
-        Collections.sort(apps, (left, right) -> {
-            String a = String.valueOf(left.loadLabel(pm));
-            String b = String.valueOf(right.loadLabel(pm));
-            int byName = String.CASE_INSENSITIVE_ORDER.compare(a, b);
-            return byName != 0 ? byName : left.activityInfo.packageName.compareTo(right.activityInfo.packageName);
-        });
-        if (apps.isEmpty()) {
-            Toast.makeText(this, "Nenhum app com tela inicial encontrado.", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        Set<String> selected = exempt ? loadExemptApps() : loadSelectedApps();
+        if (isFinishing() || isDestroyed()) return;
+        Set<String> selectedAtOpen = exempt ? loadExemptApps() : loadSelectedApps();
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(18), dp(8), dp(18), dp(8));
@@ -1095,36 +1187,17 @@ public class MainActivity extends Activity {
         hint.setPadding(0, 0, 0, dp(8));
         content.addView(hint, matchWrap());
 
-        Map<String, CheckBox> boxes = new LinkedHashMap<>();
-        for (ResolveInfo info : apps) {
-            String packageName = info.activityInfo.packageName;
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(0, dp(5), 0, dp(5));
-
-            ImageView icon = new ImageView(this);
-            icon.setImageDrawable(info.loadIcon(pm));
-            LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(34), dp(34));
-            iconParams.setMargins(0, 0, dp(10), 0);
-            row.addView(icon, iconParams);
-
-            CheckBox box = new CheckBox(this);
-            box.setText(String.valueOf(info.loadLabel(pm)));
-            box.setTextColor(TEXT);
-            box.setTextSize(14);
-            box.setChecked(selected.contains(packageName));
-            box.setTag(packageName);
-            row.addView(box, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            row.setOnClickListener(v -> box.toggle());
-            boxes.put(packageName, box);
-            content.addView(row, matchWrap());
-        }
+        TextView loading = text("Carregando apps...", 13, MUTED, false);
+        loading.setPadding(0, dp(8), 0, dp(8));
+        content.addView(loading, matchWrap());
 
         ScrollView scroll = new ScrollView(this);
         scroll.addView(content, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        Map<String, CheckBox> boxes = new LinkedHashMap<>();
+        Set<String> displayedPackages = new HashSet<>();
+        boolean[] loaded = {false};
         AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(exempt ? "Apps fora da VPN" : "Apps na VPN")
                 .setView(scroll)
@@ -1133,7 +1206,14 @@ public class MainActivity extends Activity {
                 .create();
         dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v -> {
-                    Set<String> chosen = new TreeSet<>();
+                    if (!loaded[0]) {
+                        Toast.makeText(this, "Aguarde os apps carregarem.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    // Preserva seleções que não aparecem no seletor (sem tela
+                    // inicial, removidas temporariamente ou ocultas pela ROM).
+                    Set<String> chosen = new TreeSet<>(selectedAtOpen);
+                    chosen.removeAll(displayedPackages);
                     for (Map.Entry<String, CheckBox> entry : boxes.entrySet()) {
                         if (entry.getValue().isChecked()) chosen.add(entry.getKey());
                     }
@@ -1144,7 +1224,93 @@ public class MainActivity extends Activity {
                         saveSelectedApps(chosen);
                     }
                 }));
-        dialog.show();
+        showTrackedDialog(dialog);
+
+        new Thread(() -> {
+            List<AppPickerItem> apps = new ArrayList<>();
+            try {
+                PackageManager pm = getPackageManager();
+                Intent launcherIntent = new Intent(Intent.ACTION_MAIN);
+                launcherIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<ResolveInfo> resolved = pm.queryIntentActivities(launcherIntent, 0);
+                Map<String, ResolveInfo> unique = new LinkedHashMap<>();
+                if (resolved != null) {
+                    for (ResolveInfo info : resolved) {
+                        if (info == null || info.activityInfo == null) continue;
+                        String packageName = info.activityInfo.packageName;
+                        if (packageName != null && !getPackageName().equals(packageName)
+                                && !unique.containsKey(packageName)) {
+                            unique.put(packageName, info);
+                        }
+                    }
+                }
+                for (ResolveInfo info : unique.values()) {
+                    String packageName = info.activityInfo.packageName;
+                    String label;
+                    Drawable icon = null;
+                    try {
+                        CharSequence loadedLabel = info.loadLabel(pm);
+                        label = loadedLabel == null ? packageName : String.valueOf(loadedLabel);
+                    } catch (Exception ignored) {
+                        label = packageName;
+                    }
+                    try {
+                        icon = info.loadIcon(pm);
+                    } catch (Exception ignored) {
+                    }
+                    apps.add(new AppPickerItem(packageName, label, icon));
+                }
+                Collections.sort(apps, (left, right) -> {
+                    int byName = String.CASE_INSENSITIVE_ORDER.compare(left.label, right.label);
+                    return byName != 0 ? byName : left.packageName.compareTo(right.packageName);
+                });
+            } catch (Exception ignored) {
+                apps.clear();
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || !dialog.isShowing()) return;
+                content.removeView(loading);
+                loaded[0] = true;
+                if (apps.isEmpty()) {
+                    TextView empty = text("Nenhum app com tela inicial encontrado.", 13, MUTED, false);
+                    empty.setPadding(0, dp(8), 0, dp(8));
+                    content.addView(empty, matchWrap());
+                    return;
+                }
+                for (AppPickerItem item : apps) {
+                    displayedPackages.add(item.packageName);
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(0, dp(5), 0, dp(5));
+                    row.setMinimumHeight(dp(48));
+                    row.setClickable(true);
+                    row.setFocusable(true);
+                    row.setContentDescription(item.label);
+
+                    ImageView icon = new ImageView(this);
+                    if (item.icon != null) icon.setImageDrawable(item.icon);
+                    icon.setContentDescription(null);
+                    LinearLayout.LayoutParams iconParams = new LinearLayout.LayoutParams(dp(34), dp(34));
+                    iconParams.setMargins(0, 0, dp(10), 0);
+                    row.addView(icon, iconParams);
+
+                    CheckBox box = new CheckBox(this);
+                    box.setText(item.label);
+                    box.setTextColor(TEXT);
+                    box.setTextSize(14);
+                    box.setMinHeight(dp(48));
+                    box.setChecked(selectedAtOpen.contains(item.packageName));
+                    box.setTag(item.packageName);
+                    box.setContentDescription(item.label + ", " + item.packageName);
+                    row.addView(box, new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    row.setOnClickListener(v -> box.toggle());
+                    boxes.put(item.packageName, box);
+                    content.addView(row, matchWrap());
+                }
+            });
+        }, "snoop-app-picker").start();
     }
 
     private void saveSelectedApps(Set<String> packages) {
@@ -1169,7 +1335,8 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "A lista de apps fora da VPN foi limpa: as duas não podem valer juntas.",
                     Toast.LENGTH_LONG).show();
         }
-        if ((!copy.equals(previous) || clearedExempt) && BlockerVpnService.isRunning()) {
+        if ((!copy.equals(previous) || clearedExempt)
+                && (BlockerVpnService.isRunning() || BlockerVpnService.isStarting())) {
             restartVpnForApps();
         }
     }
@@ -1195,7 +1362,8 @@ public class MainActivity extends Activity {
             Toast.makeText(this, "A lista de apps na VPN foi limpa: as duas não podem valer juntas.",
                     Toast.LENGTH_LONG).show();
         }
-        if ((!copy.equals(previous) || clearedAllowed) && BlockerVpnService.isRunning()) {
+        if ((!copy.equals(previous) || clearedAllowed)
+                && (BlockerVpnService.isRunning() || BlockerVpnService.isStarting())) {
             restartVpnForApps();
         }
     }
@@ -1217,7 +1385,9 @@ public class MainActivity extends Activity {
             statusText.setText("Reiniciando...");
             statusText.setTextColor(ACCENT);
             setStatusDot(ACCENT);
-            statusDetail.setText("Aplicando a seleção de apps na VPN.");
+            if (statusDetail != null) {
+                statusDetail.setText("Aplicando a seleção de apps na VPN.");
+            }
         }
         // O reinicio acontece dentro do servico (ACTION_RESTART) e nao como
         // STOP seguido de START: parar por fora e religar 900 ms depois deixava
@@ -1243,8 +1413,15 @@ public class MainActivity extends Activity {
     }
 
     /** Rede de seguranca: se a VPN nao voltou em 12 s, pede o start normal. */
-    private final Runnable restartVpnTask = () -> {
+    private final Runnable restartVpnTask = this::restartVpnTimeout;
+
+    private void restartVpnTimeout() {
         if (isFinishing() || isDestroyed() || !restartingVpn) return;
+        if (BlockerVpnService.isStarting()) {
+            handler.postDelayed(restartVpnTask, 3000);
+            refresh();
+            return;
+        }
         restartingVpn = false;
         if (BlockerVpnService.isRunning() || startingVpnRecently()) {
             refresh();
@@ -1252,11 +1429,11 @@ public class MainActivity extends Activity {
         }
         pendingStart = false;
         requestVpn();
-    };
+    }
 
     /** true enquanto um start foi pedido e a VPN ainda pode subir sozinha. */
     private boolean startingVpnRecently() {
-        return BlockerVpnService.lastError() == null;
+        return BlockerVpnService.isStarting() || BlockerVpnService.lastError() == null;
     }
 
     private Set<String> loadCustomBlocks() {
@@ -1332,7 +1509,12 @@ public class MainActivity extends Activity {
 
             TextView remove = text("Remover", 12, ACCENT, true);
             remove.setPaintFlags(remove.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
-            remove.setPadding(dp(8), dp(7), 0, dp(7));
+            remove.setPadding(dp(8), dp(7), dp(8), dp(7));
+            remove.setMinHeight(dp(48));
+            remove.setGravity(Gravity.CENTER_VERTICAL);
+            remove.setClickable(true);
+            remove.setFocusable(true);
+            remove.setContentDescription("Remover " + domain);
             remove.setOnClickListener(v -> removeCustomBlock(domain));
             row.addView(remove);
 
@@ -1369,7 +1551,12 @@ public class MainActivity extends Activity {
 
         TextView clear = text("Limpar", 12, ACCENT, true);
         clear.setPaintFlags(clear.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
-        clear.setPadding(dp(12), dp(2), 0, dp(2));
+        clear.setPadding(dp(12), dp(2), dp(12), dp(2));
+        clear.setMinHeight(dp(48));
+        clear.setGravity(Gravity.CENTER_VERTICAL);
+        clear.setClickable(true);
+        clear.setFocusable(true);
+        clear.setContentDescription("Limpar histórico de consultas");
         clear.setOnClickListener(v -> {
             BlockerVpnService.clearBlockedHistory();
             BlockerVpnService.clearAllowedHistory();
@@ -1412,6 +1599,10 @@ public class MainActivity extends Activity {
         TextView tab = text(label, 12, MUTED, true);
         tab.setGravity(Gravity.CENTER);
         tab.setPadding(dp(16), dp(8), dp(16), dp(8));
+        tab.setMinHeight(dp(48));
+        tab.setClickable(true);
+        tab.setFocusable(true);
+        tab.setContentDescription("Mostrar consultas " + label.toLowerCase(Locale.ROOT));
         tab.setOnClickListener(v -> {
             if (historyFilterAllowed == allowed) return;
             historyFilterAllowed = allowed;
@@ -1487,6 +1678,11 @@ public class MainActivity extends Activity {
                 TextView block = text("Bloquear", 12, ACCENT, true);
                 block.setPaintFlags(block.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
                 block.setPadding(dp(10), dp(3), dp(10), dp(3));
+                block.setMinHeight(dp(48));
+                block.setGravity(Gravity.CENTER_VERTICAL);
+                block.setClickable(true);
+                block.setFocusable(true);
+                block.setContentDescription("Bloquear " + host);
                 block.setOnClickListener(v -> confirmBlockDomain(host));
                 row.addView(block);
             }
@@ -1520,7 +1716,7 @@ public class MainActivity extends Activity {
         if (parent != null) {
             builder.setNeutralButton("Pai: " + parent, (dialog, which) -> blockDomain(parent));
         }
-        builder.show();
+        showTrackedDialog(builder.create());
     }
 
     private void blockDomain(String domain) {
@@ -1637,7 +1833,12 @@ public class MainActivity extends Activity {
 
             TextView remove = text("Remover", 12, ACCENT, true);
             remove.setPaintFlags(remove.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
-            remove.setPadding(dp(8), dp(7), 0, dp(7));
+            remove.setPadding(dp(8), dp(7), dp(8), dp(7));
+            remove.setMinHeight(dp(48));
+            remove.setGravity(Gravity.CENTER_VERTICAL);
+            remove.setClickable(true);
+            remove.setFocusable(true);
+            remove.setContentDescription("Remover " + domain);
             remove.setOnClickListener(v -> removeWhitelist(domain));
             row.addView(remove);
 
@@ -1705,12 +1906,20 @@ public class MainActivity extends Activity {
         reinforcedHint.setLineSpacing(dp(2), 1f);
         diagCard.addView(reinforcedHint);
 
+        reinforcedSwitch.setMinHeight(dp(48));
         reinforcedSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
             prefs.edit().putBoolean(BlockerVpnService.KEY_REINFORCED_DNS, checked).apply();
-            if (BlockerVpnService.isRunning()) {
-                startService(new Intent(this, BlockerVpnService.class)
-                        .setAction(BlockerVpnService.ACTION_REFRESH_UPSTREAM));
-                reinforcedSwitch.postDelayed(this::refreshDiagnostics, 350);
+            if (BlockerVpnService.isRunning() || BlockerVpnService.isStarting()) {
+                try {
+                    startService(new Intent(this, BlockerVpnService.class)
+                            .setAction(BlockerVpnService.ACTION_REFRESH_UPSTREAM));
+                } catch (Exception ignored) {
+                    Toast.makeText(this, "A opção foi salva e valerá na próxima ativação.",
+                            Toast.LENGTH_LONG).show();
+                }
+                reinforcedSwitch.postDelayed(() -> {
+                    if (!isFinishing() && !isDestroyed()) refreshDiagnostics();
+                }, 350);
             }
             Toast.makeText(this, checked
                     ? "DNS reforçado ligado: consultas liberadas vão ao resolvedor de filtragem."
@@ -1758,7 +1967,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshDiagnostics() {
-        if (diagnosticsQueries == null) return;
+        if (diagnosticsQueries == null || isFinishing() || isDestroyed()) return;
         NumberFormat format = NumberFormat.getIntegerInstance(new Locale("pt", "BR"));
         boolean running = BlockerVpnService.isRunning();
         long received = BlockerVpnService.totalQueries();
@@ -1797,6 +2006,13 @@ public class MainActivity extends Activity {
         // Com a lista "APPS NA VPN" preenchida, o proprio Snoop fica fora do tunel
         // e o teste resolveria o dominio de anuncio por fora, acusando falso
         // negativo. Nesse caso o teste so vale para os apps marcados.
+        if (BlockerVpnService.exemptApps().contains(getPackageName())
+                || loadExemptApps().contains(getPackageName())) {
+            setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
+                    "este app está fora da VPN: o teste só vale nos apps filtrados",
+                    Color.parseColor("#FFD7B0"));
+            return;
+        }
         if (!BlockerVpnService.selectedApps().isEmpty()
                 && !BlockerVpnService.selectedApps().contains(getPackageName())) {
             setDiagnostic(diagnosticsBlockTest, "Teste de bloqueio",
@@ -1838,7 +2054,8 @@ public class MainActivity extends Activity {
     }
 
     private void showBlockTestResult(boolean adBlocked, boolean internetOk) {
-        if (blockTestAction == null || diagnosticsBlockTest == null) return;
+        if (blockTestAction == null || diagnosticsBlockTest == null
+                || isFinishing() || isDestroyed()) return;
         blockTestAction.setText("TESTAR BLOQUEIO AGORA");
         blockTestAction.setEnabled(true);
         if (adBlocked && internetOk) {
@@ -1907,7 +2124,7 @@ public class MainActivity extends Activity {
         BlockerVpnService.setExemptApps(empty);
         renderAppsSummary();
         refreshDiagnostics();
-        if (BlockerVpnService.isRunning()) {
+        if (BlockerVpnService.isRunning() || BlockerVpnService.isStarting()) {
             restartVpnForApps();
             Toast.makeText(this, "Filtro removido: o DNS de todos os apps passa pelo bloqueador.", Toast.LENGTH_LONG).show();
         } else {
@@ -2008,6 +2225,8 @@ public class MainActivity extends Activity {
                 new int[]{Color.parseColor("#5B3C86"), Color.parseColor("#2B2038")});
         autoUpdateSwitch.setThumbTintList(thumb);
         autoUpdateSwitch.setTrackTintList(track);
+        autoUpdateSwitch.setMinHeight(dp(48));
+        autoUpdateSwitch.setContentDescription("Atualização automática");
         autoUpdateSwitch.setChecked(prefs.getBoolean(UpdateManager.KEY_AUTO_UPDATE, true));
         updateCard.addView(autoUpdateSwitch);
         autoUpdateSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
@@ -2110,7 +2329,12 @@ public class MainActivity extends Activity {
                 .setNegativeButton("DEPOIS", (d, which) -> updateDialogShowing = false)
                 .create();
         dialog.setOnCancelListener(d -> updateDialogShowing = false);
-        dialog.show();
+        updateDialog = dialog;
+        showTrackedDialog(dialog);
+        if (!dialog.isShowing()) {
+            updateDialog = null;
+            updateDialogShowing = false;
+        }
     }
 
     private void downloadUpdate(UpdateManager.UpdateInfo info) {
@@ -2132,17 +2356,17 @@ public class MainActivity extends Activity {
                 .setView(box)
                 .setCancelable(false)
                 .create();
-        progressDialog.show();
+        showTrackedDialog(progressDialog);
 
         new Thread(() -> {
             try {
                 File apk = UpdateManager.download(this, info, (downloaded, total) -> runOnUiThread(() -> {
-                    if (total > 0) {
+                    if (!isFinishing() && !isDestroyed() && progressDialog.isShowing() && total > 0) {
                         progressBar.setProgress((int) Math.min(100L, downloaded * 100L / total));
                     }
                 }));
                 runOnUiThread(() -> {
-                    progressDialog.dismiss();
+                    try { progressDialog.dismiss(); } catch (Exception ignored) {}
                     if (isFinishing() || isDestroyed()) return;
                     if (UpdateManager.canInstall(this)) {
                         installUpdate(apk);
@@ -2152,36 +2376,38 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    progressDialog.dismiss();
+                    try { progressDialog.dismiss(); } catch (Exception ignored) {}
                     if (isFinishing() || isDestroyed()) return;
-                    new AlertDialog.Builder(this)
+                    AlertDialog errorDialog = new AlertDialog.Builder(this)
                             .setTitle("Não foi possível atualizar")
                             .setMessage(e.getMessage() == null
                                     ? "Falha ao baixar a atualização."
                                     : e.getMessage())
                             .setPositiveButton("OK", null)
-                            .show();
+                            .create();
+                    showTrackedDialog(errorDialog);
                 });
             }
         }, "snoop-update-download").start();
     }
 
     private void showInstallPermissionDialog(File apk) {
-        pendingUpdateFile = apk;
-        new AlertDialog.Builder(this)
+        setPendingUpdateFile(apk);
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Permitir instalação")
                 .setMessage("Para instalar a atualização, permita que o Snoop Blocker instale apps desconhecidos. "
                         + "O Android vai abrir a tela de permissão; depois volte ao app.")
                 .setPositiveButton("ABRIR AJUSTES", (d, which) -> UpdateManager.openInstallPermissionSettings(this))
-                .setNegativeButton("AGORA NÃO", (d, which) -> pendingUpdateFile = null)
-                .show();
+                .setNegativeButton("AGORA NÃO", (d, which) -> setPendingUpdateFile(null))
+                .create();
+        showTrackedDialog(dialog);
     }
 
     private void installUpdate(File apk) {
         try {
             UpdateManager.install(this, apk);
         } catch (Exception e) {
-            pendingUpdateFile = apk;
+            setPendingUpdateFile(apk);
             Toast.makeText(this, "Não foi possível abrir o instalador: " + e.getMessage(),
                     Toast.LENGTH_LONG).show();
         }
@@ -2237,7 +2463,7 @@ public class MainActivity extends Activity {
         intent.putExtra(Intent.EXTRA_TITLE, "snoop-blocker-listas.txt");
         try {
             startActivityForResult(Intent.createChooser(intent, "Salvar backup"), REQ_EXPORT);
-        } catch (ActivityNotFoundException e) {
+        } catch (Exception e) {
             Toast.makeText(this, "Nenhum app de arquivos disponível para exportar.", Toast.LENGTH_LONG).show();
         }
     }
@@ -2248,7 +2474,7 @@ public class MainActivity extends Activity {
         intent.setType("text/plain");
         try {
             startActivityForResult(Intent.createChooser(intent, "Abrir backup"), REQ_IMPORT);
-        } catch (ActivityNotFoundException e) {
+        } catch (Exception e) {
             Toast.makeText(this, "Nenhum app de arquivos disponível para importar.", Toast.LENGTH_LONG).show();
         }
     }
@@ -2268,38 +2494,91 @@ public class MainActivity extends Activity {
     }
 
     private void writeBackup(Uri uri) {
-        try (OutputStream stream = getContentResolver().openOutputStream(uri)) {
-            if (stream == null) throw new IllegalStateException("Destino indisponível.");
-            try (OutputStreamWriter writer = new OutputStreamWriter(stream, StandardCharsets.UTF_8)) {
-                writer.write(buildBackupText());
-                writer.flush();
+        new Thread(() -> {
+            String error = null;
+            try {
+                byte[] bytes = buildBackupText().getBytes(StandardCharsets.UTF_8);
+                if (bytes.length > MAX_BACKUP_BYTES) {
+                    throw new IllegalStateException("Backup maior que o limite permitido.");
+                }
+                try (OutputStream stream = getContentResolver().openOutputStream(uri)) {
+                    if (stream == null) throw new IllegalStateException("Destino indisponível.");
+                    stream.write(bytes);
+                    stream.flush();
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
             }
-            Toast.makeText(this, "Listas exportadas.", Toast.LENGTH_SHORT).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "Não foi possível exportar: " + e.getMessage(), Toast.LENGTH_LONG).show();
-        }
+            String finalError = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (finalError == null) {
+                    Toast.makeText(this, "Listas exportadas.", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, "Não foi possível exportar: " + finalError,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        }, "snoop-backup-export").start();
     }
 
     private void readBackup(Uri uri) {
-        StringBuilder content = new StringBuilder();
-        try (InputStream stream = getContentResolver().openInputStream(uri)) {
-            if (stream == null) throw new IllegalStateException("Arquivo indisponível.");
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(stream, StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    content.append(line).append('\n');
+        new Thread(() -> {
+            BackupData data = null;
+            String error = null;
+            try (InputStream stream = getContentResolver().openInputStream(uri)) {
+                if (stream == null) throw new IllegalStateException("Arquivo indisponível.");
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                byte[] buffer = new byte[8192];
+                int total = 0;
+                int read;
+                while ((read = stream.read(buffer)) != -1) {
+                    total += read;
+                    if (total > MAX_BACKUP_BYTES) {
+                        throw new IllegalStateException("Arquivo maior que o limite permitido.");
+                    }
+                    bytes.write(buffer, 0, read);
                 }
+                data = parseBackup(new String(bytes.toByteArray(), StandardCharsets.UTF_8));
+                filterImportedPackages(data.apps);
+                filterImportedPackages(data.exemptApps);
+            } catch (Exception e) {
+                error = e.getMessage();
             }
-        } catch (Exception e) {
-            Toast.makeText(this, "Não foi possível importar: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            return;
+            BackupData finalData = data;
+            String finalError = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (finalError != null || finalData == null) {
+                    Toast.makeText(this, "Não foi possível importar: "
+                            + (finalError == null ? "arquivo inválido." : finalError),
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    applyBackup(finalData);
+                }
+            });
+        }, "snoop-backup-import").start();
+    }
+
+    private void filterImportedPackages(Set<String> packages) {
+        Set<String> valid = new TreeSet<>();
+        for (String raw : packages) {
+            String packageName = validPackage(raw);
+            if (packageName == null || getPackageName().equals(packageName)) continue;
+            try {
+                getPackageManager().getPackageInfo(packageName, 0);
+                valid.add(packageName);
+            } catch (Exception ignored) {
+            }
         }
-        applyBackup(parseBackup(content.toString()));
+        packages.clear();
+        packages.addAll(valid);
     }
 
     private BackupData parseBackup(String content) {
         BackupData data = new BackupData();
         String section = "";
+        int items = 0;
         for (String raw : content.split("\\r?\\n")) {
             String line = raw.trim();
             if (line.isEmpty() || line.startsWith("#")) continue;
@@ -2307,13 +2586,20 @@ public class MainActivity extends Activity {
                 section = line.substring(1, line.length() - 1).trim().toLowerCase(Locale.ROOT);
                 continue;
             }
+            if (!"exceptions".equals(section) && !"custom_blocks".equals(section)
+                    && !"apps".equals(section) && !"apps_exempt".equals(section)) {
+                continue;
+            }
+            if (++items > MAX_BACKUP_ITEMS) {
+                throw new IllegalArgumentException("Arquivo com itens demais.");
+            }
             if ("exceptions".equals(section)) {
                 data.exceptions.add(line);
             } else if ("custom_blocks".equals(section)) {
                 data.customBlocks.add(line);
             } else if ("apps".equals(section)) {
                 data.apps.add(line);
-            } else if ("apps_exempt".equals(section)) {
+            } else {
                 data.exemptApps.add(line);
             }
         }
@@ -2325,10 +2611,10 @@ public class MainActivity extends Activity {
         Set<String> customs = loadCustomBlocks();
         Set<String> apps = loadSelectedApps();
         Set<String> exemptApps = loadExemptApps();
+        Set<String> oldApps = new TreeSet<>(apps);
+        Set<String> oldExemptApps = new TreeSet<>(exemptApps);
         int oldExceptions = exceptions.size();
         int oldCustoms = customs.size();
-        int oldApps = apps.size();
-        int oldExempt = exemptApps.size();
 
         for (String raw : data.exceptions) {
             String domain = normalizeDomain(raw);
@@ -2342,44 +2628,39 @@ public class MainActivity extends Activity {
             if (isCoveredBy(exceptions, domain)) continue;
             customs.add(domain);
         }
-        for (String raw : data.apps) {
-            String packageName = validPackage(raw);
-            if (packageName == null) continue;
-            try {
-                getPackageManager().getPackageInfo(packageName, 0);
-                apps.add(packageName);
-            } catch (PackageManager.NameNotFoundException ignored) {
-            }
-        }
 
-        // As duas listas de apps nao convivem: o backup so traz a de liberados
-        // quando a lista de apps na VPN estiver vazia.
-        if (!apps.isEmpty()) {
+        Set<String> importedApps = cleanPackages(data.apps);
+        Set<String> importedExemptApps = cleanPackages(data.exemptApps);
+        // As duas listas não convivem. Se o backup traz apps na VPN, esse modo
+        // vence e limpa os liberados; se traz só liberados, limpa os da VPN.
+        if (!importedApps.isEmpty()) {
+            apps.addAll(importedApps);
             exemptApps.clear();
-        } else {
-            for (String raw : data.exemptApps) {
-                String packageName = validPackage(raw);
-                if (packageName == null) continue;
-                try {
-                    getPackageManager().getPackageInfo(packageName, 0);
-                    exemptApps.add(packageName);
-                } catch (PackageManager.NameNotFoundException ignored) {
-                }
-            }
+        } else if (!importedExemptApps.isEmpty()) {
+            exemptApps.addAll(importedExemptApps);
+            apps.clear();
         }
 
         int addedExceptions = exceptions.size() - oldExceptions;
         int addedCustoms = customs.size() - oldCustoms;
-        int addedApps = apps.size() - oldApps;
-        int addedExempt = exemptApps.size() - oldExempt;
-        if (addedExceptions == 0 && addedCustoms == 0 && addedApps == 0 && addedExempt == 0) {
+        int addedApps = 0;
+        for (String packageName : apps) {
+            if (!oldApps.contains(packageName)) addedApps++;
+        }
+        int addedExempt = 0;
+        for (String packageName : exemptApps) {
+            if (!oldExemptApps.contains(packageName)) addedExempt++;
+        }
+        boolean appsChanged = !apps.equals(oldApps);
+        boolean exemptChanged = !exemptApps.equals(oldExemptApps);
+        if (addedExceptions == 0 && addedCustoms == 0 && !appsChanged && !exemptChanged) {
             Toast.makeText(this, "Nenhum item novo para importar.", Toast.LENGTH_SHORT).show();
             return;
         }
 
         if (addedExceptions != 0) saveWhitelist(exceptions);
         if (addedCustoms != 0) saveCustomBlocks(customs);
-        if (addedApps != 0 || addedExempt != 0) {
+        if (appsChanged || exemptChanged) {
             Set<String> copy = new TreeSet<>(apps);
             Set<String> exemptCopy = new TreeSet<>(exemptApps);
             prefs.edit()
@@ -2389,12 +2670,14 @@ public class MainActivity extends Activity {
             BlockerVpnService.setSelectedApps(copy);
             BlockerVpnService.setExemptApps(exemptCopy);
             renderAppsSummary();
+            refreshDiagnostics();
         }
 
         Toast.makeText(this, "Importado: " + addedExceptions + " exceção(ões), "
                 + addedCustoms + " bloqueio(s), " + addedApps + " app(s) na VPN, "
                 + addedExempt + " app(s) liberado(s).", Toast.LENGTH_LONG).show();
-        if ((addedApps != 0 || addedExempt != 0) && BlockerVpnService.isRunning()) {
+        if ((appsChanged || exemptChanged)
+                && (BlockerVpnService.isRunning() || BlockerVpnService.isStarting())) {
             restartVpnForApps();
         }
     }
@@ -2471,7 +2754,8 @@ public class MainActivity extends Activity {
         if (powerButton != null) {
             powerButton.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
         }
-        if (BlockerVpnService.isRunning() || pendingStart || restartingVpn) {
+        if (BlockerVpnService.isRunning() || BlockerVpnService.isStarting()
+                || pendingStart || restartingVpn) {
             stopVpn();
         } else {
             requestVpn();
@@ -2481,7 +2765,7 @@ public class MainActivity extends Activity {
     private void refreshPowerButton() {
         if (powerButton == null || powerLabel == null || powerIcon == null) return;
         boolean running = BlockerVpnService.isRunning();
-        boolean busy = pendingStart || restartingVpn;
+        boolean busy = pendingStart || restartingVpn || BlockerVpnService.isStarting();
         boolean failed = !running && !busy && BlockerVpnService.lastError() != null;
 
         int accentColor;
@@ -2593,13 +2877,14 @@ public class MainActivity extends Activity {
 
     private void showNotificationsBlockedDialog() {
         if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this)
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle("Notificações bloqueadas")
                 .setMessage("O Android está bloqueando as notificações do Snoop Blocker. "
                         + "Libere o app nas configurações de notificação para poder silenciar ou reativar o aviso da VPN.")
-                .setPositiveButton("Abrir configurações", (dialog, which) -> openNotificationSettings())
+                .setPositiveButton("Abrir configurações", (d, which) -> openNotificationSettings())
                 .setNegativeButton("Agora não", null)
-                .show();
+                .create();
+        showTrackedDialog(dialog);
     }
 
     private void openNotificationSettings() {
@@ -2646,42 +2931,66 @@ public class MainActivity extends Activity {
     }
 
     private void requestVpn() {
+        if (isFinishing() || isDestroyed()) return;
         restartingVpn = false;
         handler.removeCallbacks(restartVpnTask);
         pendingStart = true;
-        Intent prepare = VpnService.prepare(this);
-        if (prepare != null) {
-            startActivityForResult(prepare, REQ_VPN);
-        } else {
-            startVpn();
+        try {
+            Intent prepare = VpnService.prepare(this);
+            if (prepare != null) {
+                startActivityForResult(prepare, REQ_VPN);
+            } else {
+                startVpn();
+            }
+        } catch (Exception e) {
+            pendingStart = false;
+            Toast.makeText(this, "Não foi possível iniciar a VPN.", Toast.LENGTH_LONG).show();
+            refresh();
         }
     }
 
     private void startVpn() {
+        pendingStart = true;
         prefs.edit().putBoolean(BlockerVpnService.KEY_AUTO_START, true).apply();
         Intent intent = new Intent(this, BlockerVpnService.class);
         intent.setAction(BlockerVpnService.ACTION_START);
-        if (Build.VERSION.SDK_INT >= 26) {
-            startForegroundService(intent);
-        } else {
-            startService(intent);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                startForegroundService(intent);
+            } else {
+                startService(intent);
+            }
+        } catch (Exception e) {
+            pendingStart = false;
+            Toast.makeText(this, "Não foi possível iniciar a VPN.", Toast.LENGTH_LONG).show();
+            refresh();
+            return;
         }
-        statusText.setText("Iniciando...");
-        statusText.setTextColor(ACCENT);
-        statusDetail.setText("Aguardando a VPN local subir.");
+        if (statusText != null) {
+            statusText.setText("Iniciando...");
+            statusText.setTextColor(ACCENT);
+        }
+        if (statusDetail != null) statusDetail.setText("Aguardando a VPN local subir.");
     }
 
     private void stopVpn() {
         prefs.edit().putBoolean(BlockerVpnService.KEY_AUTO_START, false).apply();
         Intent intent = new Intent(this, BlockerVpnService.class);
         intent.setAction(BlockerVpnService.ACTION_STOP);
-        startService(intent);
+        try {
+            startService(intent);
+        } catch (Exception ignored) {
+            Toast.makeText(this, "Não foi possível parar a VPN agora.", Toast.LENGTH_LONG).show();
+        }
         restartingVpn = false;
         handler.removeCallbacks(restartVpnTask);
         pendingStart = false;
-        statusText.setText("Desativado");
-        statusText.setTextColor(MUTED);
-        statusDetail.setText("O bloqueio foi desligado.");
+        if (statusText != null) {
+            statusText.setText("Desativado");
+            statusText.setTextColor(MUTED);
+        }
+        if (statusDetail != null) statusDetail.setText("O bloqueio foi desligado.");
+        refreshPowerButton();
     }
 
     private boolean hasStrictPrivateDns() {
@@ -2695,9 +3004,16 @@ public class MainActivity extends Activity {
     }
 
     private void refresh() {
+        if (statusText == null || isFinishing() || isDestroyed()) return;
         boolean running = BlockerVpnService.isRunning();
-        if (statusText == null) return;
-        if (running) {
+        boolean starting = BlockerVpnService.isStarting();
+        if (running && restartingVpn && starting) {
+            statusText.setText("Reiniciando...");
+            statusText.setTextColor(ACCENT);
+            setStatusDot(ACCENT);
+            statusDetail.setText("Aplicando a seleção de apps na VPN.");
+            statusDetail.setTextColor(MUTED);
+        } else if (running) {
             // A VPN voltou: encerra o estado de reinicio e cancela a rede de seguranca.
             restartingVpn = false;
             pendingStart = false;
@@ -2731,17 +3047,17 @@ public class MainActivity extends Activity {
             }
             statusDetail.setText(detail);
             statusDetail.setTextColor(detailColor);
+        } else if (restartingVpn || pendingStart || starting) {
+            statusText.setText("Iniciando...");
+            statusText.setTextColor(ACCENT);
+            setStatusDot(ACCENT);
+            statusDetail.setText("Aguardando a VPN local subir.");
         } else if (BlockerVpnService.lastError() != null) {
             pendingStart = false;
             statusText.setText("Falha ao ativar");
             statusText.setTextColor(RED);
             setStatusDot(RED);
             statusDetail.setText(BlockerVpnService.lastError());
-        } else if (restartingVpn || pendingStart) {
-            statusText.setText("Iniciando...");
-            statusText.setTextColor(ACCENT);
-            setStatusDot(ACCENT);
-            statusDetail.setText("Aguardando a VPN local subir.");
         } else {
             statusText.setText("Desativado");
             statusText.setTextColor(MUTED);
@@ -2770,8 +3086,9 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_NOTIFICATIONS) {
-            handler.postDelayed(this::maybeShowBatteryPrompt, 350);
+        if (requestCode == REQ_NOTIFICATIONS && !isFinishing() && !isDestroyed()) {
+            handler.removeCallbacks(batteryPromptTask);
+            handler.postDelayed(batteryPromptTask, 350);
         }
     }
 
@@ -2796,7 +3113,7 @@ public class MainActivity extends Activity {
             } else {
                 pendingStart = false;
                 refresh();
-                statusDetail.setText("Autorização da VPN cancelada.");
+                if (statusDetail != null) statusDetail.setText("Autorização da VPN cancelada.");
             }
         }
     }

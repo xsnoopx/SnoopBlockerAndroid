@@ -18,10 +18,11 @@ public class UpdateFileProvider extends ContentProvider {
     private static final String AUTHORITY_SUFFIX = ".updates";
 
     public static Uri getUriForFile(Context context, File file) throws IOException {
-        File base = baseDir(context);
-        String canonicalBase = base.getCanonicalPath();
-        String canonicalFile = file.getCanonicalPath();
-        if (!canonicalFile.startsWith(canonicalBase + File.separator)) {
+        File base = baseDir(context).getCanonicalFile();
+        File canonicalFile = file.getCanonicalFile();
+        if (!base.equals(canonicalFile.getParentFile())
+                || !canonicalFile.isFile()
+                || !canonicalFile.getName().toLowerCase().endsWith(".apk")) {
             throw new IOException("Arquivo fora da pasta de atualizações.");
         }
         return new Uri.Builder()
@@ -36,11 +37,17 @@ public class UpdateFileProvider extends ContentProvider {
     }
 
     private File fileForUri(Uri uri) throws IOException {
+        if (uri == null || uri.getPathSegments().size() != 1) {
+            throw new FileNotFoundException("Arquivo ausente.");
+        }
         String name = uri.getLastPathSegment();
-        if (name == null || name.isEmpty()) throw new FileNotFoundException("Arquivo ausente.");
-        File base = baseDir(getContext());
+        if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\")
+                || !name.toLowerCase().endsWith(".apk")) {
+            throw new FileNotFoundException("Arquivo ausente.");
+        }
+        File base = baseDir(getContext()).getCanonicalFile();
         File file = new File(base, name).getCanonicalFile();
-        if (!file.getPath().startsWith(base.getCanonicalPath() + File.separator)) {
+        if (!base.equals(file.getParentFile())) {
             throw new FileNotFoundException("Arquivo fora da pasta de atualizações.");
         }
         return file;
@@ -53,10 +60,12 @@ public class UpdateFileProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        if (!"r".equals(mode)) throw new FileNotFoundException("Somente leitura.");
+        if (!"r".equals(mode) && !"rb".equals(mode)) {
+            throw new FileNotFoundException("Somente leitura.");
+        }
         try {
             File file = fileForUri(uri);
-            if (!file.exists()) throw new FileNotFoundException("APK não encontrado.");
+            if (!file.isFile()) throw new FileNotFoundException("APK não encontrado.");
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY);
         } catch (IOException e) {
             throw new FileNotFoundException(e.getMessage());
@@ -65,7 +74,12 @@ public class UpdateFileProvider extends ContentProvider {
 
     @Override
     public String getType(Uri uri) {
-        return "application/vnd.android.package-archive";
+        try {
+            return fileForUri(uri).isFile()
+                    ? "application/vnd.android.package-archive" : null;
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     @Override

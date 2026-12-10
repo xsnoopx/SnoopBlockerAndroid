@@ -34,7 +34,9 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
+import java.net.IDN;
 import java.net.InetAddress;
+import java.net.SocketTimeoutException;
 import java.net.StandardProtocolFamily;
 import java.nio.channels.DatagramChannel;
 import java.nio.charset.StandardCharsets;
@@ -146,14 +148,16 @@ public class BlockerVpnService extends VpnService {
         }
     }
 
+    private final Object lifecycleLock = new Object();
     private volatile Session session;
     private int sessionSeq;
     private ExecutorService workers;
     /** Fd recem-criado pelo establish(), antes de virar sessao. */
     private ParcelFileDescriptor tun;
     private Thread reader;
+    private Thread startThread;
     private volatile boolean stopping;
-    private volatile boolean starting;
+    private static volatile boolean starting;
     private volatile boolean startFromBoot;
     private volatile long lastNotificationUpdate;
     /**
@@ -175,6 +179,10 @@ public class BlockerVpnService extends VpnService {
 
     public static boolean isRunning() {
         return running;
+    }
+
+    public static boolean isStarting() {
+        return starting;
     }
 
     /** Consultas DNS que entraram na VPN desde que a protecao ligou. */
@@ -241,15 +249,19 @@ public class BlockerVpnService extends VpnService {
     @Override
     public void onCreate() {
         super.onCreate();
-        notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
-        registerNetworkCallback();
-        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        loadWhitelist();
-        loadCustomBlocks();
-        loadSelectedApps();
-        loadExemptApps();
-        createChannel();
+        try {
+            notificationManager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            connectivityManager = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            loadWhitelist();
+            loadCustomBlocks();
+            loadSelectedApps();
+            loadExemptApps();
+            createChannel();
+            registerNetworkCallback();
+        } catch (Throwable e) {
+            Log.e(TAG, "Falha ao preparar o servico VPN", e);
+        }
     }
 
     private void createChannel() {
@@ -277,7 +289,7 @@ public class BlockerVpnService extends VpnService {
                     NotificationManager.IMPORTANCE_LOW);
             createChannelIfMissing(manager, CHANNEL_SILENT_ID, "Snoop Blocker VPN (silencioso)",
                     NotificationManager.IMPORTANCE_MIN);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "Nao foi possivel preparar os canais de notificacao", e);
         }
     }
@@ -315,74 +327,121 @@ public class BlockerVpnService extends VpnService {
             if (manager.getNotificationChannel(CHANNEL_ID) != null) {
                 manager.deleteNotificationChannel(CHANNEL_ID);
             }
-        } catch (Exception e) {
-            Log.w(TAG, "Canal antigo mantido: " + e.getMessage());
+        } catch (Throwable e) {
+            Log.w(TAG, "Canal antigo mantido");
         }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent == null ? ACTION_START : intent.getAction();
-        if (ACTION_STOP.equals(action)) {
-            boolean keepAutoStart = intent != null
-                    && intent.getBooleanExtra(EXTRA_KEEP_AUTO_START, false);
-            lastError = null;
-            stopVpn();
-            if (!keepAutoStart && prefs != null) {
-                prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
+        try {
+            String action = intent == null ? null : intent.getAction();
+            if (ACTION_STOP.equals(action)) {
+                boolean keepAutoStart = intent.getBooleanExtra(EXTRA_KEEP_AUTO_START, false);
+                synchronized (lifecycleLock) {
+                    lastError = null;
+                    stopVpnLocked();
+                    if (!keepAutoStart && prefs != null) {
+                        prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
+                    }
+                }
+                syncShortcut(this);
+                stopSelf();
+                return START_NOT_STICKY;
             }
-            syncShortcut(this);
-            stopSelf();
-            return START_NOT_STICKY;
-        }
 
-        if (ACTION_RESTART.equals(action)) {
-            // Reinicio pedido pela tela de apps: o servico mesmo derruba e sobe de
-            // novo. Antes a tela mandava STOP e, 900 ms depois, START; quando o
-            // START chegava cedo demais o servico ignorava e a protecao ficava
-            // desligada (era o que acontecia ao escolher um app).
-            restartForApps();
-            return START_STICKY;
-        }
-
-        if (ACTION_REFRESH_UPSTREAM.equals(action)) {
-            // O interruptor do DNS reforçado mudou: so a ordem dos servidores de
-            // encaminhamento muda, o tunel e a selecao de apps continuam iguais.
-            lastUpstreamRefresh = 0;
-            refreshUpstreamDns(true);
-            if (!running) stopSelf();
-            return START_STICKY;
-        }
-
-        if (ACTION_REFRESH_NOTIFICATION.equals(action)) {
-            // O modo silencioso mudou. Os canais ja existem, entao basta republicar o
-            // aviso em primeiro plano no canal novo: nenhum canal e apagado aqui.
-            ensureChannels(this);
-            if (running) {
-                startInForegroundSafe("Protegido", "VPN local ativa");
+            if (ACTION_RESTART.equals(action)) {
+                restartForApps();
                 return START_STICKY;
             }
-            syncShortcut(this);
+
+            if (ACTION_REFRESH_UPSTREAM.equals(action)) {
+                if (!running && !starting) {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+                lastUpstreamRefresh = 0;
+                refreshUpstreamDns(true);
+                return START_STICKY;
+            }
+
+            if (ACTION_REFRESH_NOTIFICATION.equals(action)) {
+                ensureChannels(this);
+                if (running || starting) {
+                    startInForegroundSafe(running ? "Protegido" : "Iniciando",
+                            running ? "VPN local ativa" : "Carregando a lista de domínios...");
+                    return START_STICKY;
+                }
+                syncShortcut(this);
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+
+            boolean fromBoot = intent != null
+                    && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
+            if (intent == null) {
+                boolean shouldRestart = prefs != null
+                        && (prefs.getBoolean(KEY_AUTO_START, false)
+                        || prefs.getBoolean("running", false));
+                if (!shouldRestart) {
+                    stopSelf();
+                    return START_NOT_STICKY;
+                }
+                fromBoot = true;
+            }
+            startFromBoot = fromBoot;
+            if (!startFromBoot && prefs != null) {
+                prefs.edit().putBoolean(KEY_AUTO_START, true).apply();
+            }
+            registerNetworkCallback();
+            startInForegroundSafe("Iniciando", "Carregando a lista de domínios...");
+            synchronized (lifecycleLock) {
+                if (running || starting) return START_STICKY;
+                lastError = null;
+                stopping = false;
+                starting = true;
+                final int generationNow = generation;
+                final Thread oldReader = reader;
+                final Thread oldStart = startThread;
+                startThread = new Thread(() -> {
+                    joinQuietly(oldReader, 2500);
+                    joinQuietly(oldStart, 15000);
+                    synchronized (lifecycleLock) {
+                        if (generationNow != generation || stopping) {
+                            if (generationNow == generation) starting = false;
+                            return;
+                        }
+                    }
+                    startVpn(generationNow);
+                }, "snoop-vpn-start");
+                startThread.start();
+            }
+            return START_STICKY;
+        } catch (Throwable e) {
+            Log.e(TAG, "Falha ao processar comando da VPN", e);
+            synchronized (lifecycleLock) {
+                starting = false;
+                running = false;
+            }
+            if (prefs != null) prefs.edit().putBoolean("running", false).apply();
+            notifySafe("Falha ao iniciar", "Não foi possível iniciar a VPN.");
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } catch (Throwable ignored) {
+            }
             stopSelf();
             return START_NOT_STICKY;
         }
-
-        startFromBoot = intent != null && intent.getBooleanExtra(EXTRA_FROM_BOOT, false);
-        if (!startFromBoot && prefs != null) {
-            // Ligar pelo atalho da barra vale como escolha do usuário: religa também no boot.
-            prefs.edit().putBoolean(KEY_AUTO_START, true).apply();
-        }
-        startInForegroundSafe("Iniciando", "Carregando a lista de domínios...");
-        if (running || starting || (reader != null && reader.isAlive())) return START_STICKY;
-
-        lastError = null;
-        stopping = false;
-        starting = true;
-        final int generationNow = generation;
-        new Thread(() -> startVpn(generationNow), "snoop-vpn-start").start();
-        return START_STICKY;
     }
 
+    private static void joinQuietly(Thread thread, long timeoutMs) {
+        if (thread == null || thread == Thread.currentThread() || !thread.isAlive()) return;
+        try {
+            thread.join(timeoutMs);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
 
     private void startInForeground(Notification notification) {
         if (notificationManager != null) {
@@ -399,11 +458,11 @@ public class BlockerVpnService extends VpnService {
     private void startInForegroundSafe(String title, String text) {
         try {
             startInForeground(buildNotification(title, text));
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "Falha ao republicar o aviso da VPN", e);
             try {
                 startInForeground(fallbackNotification(title, text));
-            } catch (Exception second) {
+            } catch (Throwable second) {
                 Log.e(TAG, "Aviso da VPN nao pode ser publicado");
             }
         }
@@ -424,6 +483,19 @@ public class BlockerVpnService extends VpnService {
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .build();
+    }
+
+    private void notifySafe(String title, String text) {
+        if (notificationManager == null) return;
+        try {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification(title, text));
+        } catch (Throwable first) {
+            try {
+                notificationManager.notify(NOTIFICATION_ID, fallbackNotification(title, text));
+            } catch (Throwable second) {
+                Log.w(TAG, "Aviso da VPN nao pode ser publicado");
+            }
+        }
     }
 
     private static final class ServiceInfoCompat {
@@ -465,12 +537,12 @@ public class BlockerVpnService extends VpnService {
             if (prepare != null) {
                 Log.w(TAG, "VPN precisa de autorização do usuário");
                 lastError = "Toque no aviso para autorizar a VPN.";
+                running = false;
+                startedAt = 0;
+                if (prefs != null) prefs.edit().putBoolean("running", false).apply();
                 // Mantem o aviso em primeiro plano, mas sem tentar establish() em loop:
                 // cada tentativa acordava o aparelho a cada 10 s e esquentava a bateria.
-                if (notificationManager != null) {
-                    notificationManager.notify(NOTIFICATION_ID,
-                            buildNotification("Reative a proteção", lastError));
-                }
+                notifySafe("Reative a proteção", lastError);
                 return;
             }
 
@@ -497,25 +569,28 @@ public class BlockerVpnService extends VpnService {
             totalQueries.set(0);
             startedAt = SystemClock.elapsedRealtime();
             clearBlockedHistory();
+            clearAllowedHistory();
             running = true;
             lastError = null;
-            prefs.edit().putBoolean("running", true).apply();
+            if (prefs != null) prefs.edit().putBoolean("running", true).apply();
             updateNotification("Protegido", "VPN local ativa");
             startWorkers();
 
             reader = new Thread(() -> readLoop(newSession), "snoop-dns-reader");
             reader.start();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.e(TAG, "Falha ao iniciar VPN", e);
             lastError = e.getMessage() == null ? "Não foi possível iniciar a VPN." : e.getMessage();
             running = false;
-            prefs.edit().putBoolean("running", false).apply();
+            startedAt = 0;
+            upstreamLabel = null;
+            if (prefs != null) prefs.edit().putBoolean("running", false).apply();
             closeTun();
-            if (notificationManager != null) {
-                notificationManager.notify(NOTIFICATION_ID,
-                        buildNotification("Falha ao iniciar", lastError));
+            notifySafe("Falha ao iniciar", lastError);
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } catch (Throwable ignored) {
             }
-            stopForeground(STOP_FOREGROUND_REMOVE);
             postShortcutAttention(this);
             stopSelf();
         } finally {
@@ -571,7 +646,9 @@ public class BlockerVpnService extends VpnService {
             builder.setBlocking(true);
             configureApps(builder);
             return builder.establish();
-        } catch (Exception e) {
+        } catch (AppSelectionException e) {
+            throw e;
+        } catch (Throwable e) {
             Log.w(TAG, "Nao foi possivel estabelecer a VPN"
                     + (ipv6 ? " com DNS IPv6" : ""), e);
             return null;
@@ -597,8 +674,12 @@ public class BlockerVpnService extends VpnService {
                     builder.addDisallowedApplication(packageName);
                     applied++;
                 } catch (PackageManager.NameNotFoundException e) {
-                    Log.w(TAG, "App liberado não está instalado: " + packageName);
+                    Log.w(TAG, "App liberado nao esta instalado");
                 }
+            }
+            try {
+                builder.addDisallowedApplication(getPackageName());
+            } catch (PackageManager.NameNotFoundException ignored) {
             }
             Log.i(TAG, "Apps fora da VPN: " + applied + " de " + exempt.size() + " liberado(s)");
             return;
@@ -611,40 +692,57 @@ public class BlockerVpnService extends VpnService {
                     builder.addAllowedApplication(packageName);
                     applied++;
                 } catch (PackageManager.NameNotFoundException e) {
-                    Log.w(TAG, "App selecionado não está instalado: " + packageName);
+                    Log.w(TAG, "App selecionado nao esta instalado");
                 }
             }
             Log.i(TAG, "Apps na VPN: " + applied + " de " + allowed.size() + " selecionado(s)");
+            if (applied == 0) {
+                throw new AppSelectionException(
+                        "Nenhum app selecionado esta instalado; protecao nao iniciada.");
+            }
             return;
+        }
+        try {
+            builder.addDisallowedApplication(getPackageName());
+        } catch (PackageManager.NameNotFoundException ignored) {
         }
         Log.i(TAG, "Apps na VPN: todos");
     }
 
+    private static final class AppSelectionException extends RuntimeException {
+        AppSelectionException(String message) {
+            super(message);
+        }
+    }
     /**
      * Reinicia a VPN para aplicar a selecao de apps sem a corrida de parar por
      * fora e religar em um tempo fixo: o proprio servico encerra a sessao atual
      * e so chama startVpn() depois que o leitor antigo saiu.
      */
     private void restartForApps() {
-        final Thread oldReader = reader;
-        stopVpn();
-        startInForegroundSafe("Reiniciando", "Aplicando a seleção de apps...");
-        final int generationNow = generation;
-        starting = true;
-        new Thread(() -> {
-            if (oldReader != null) {
-                try {
-                    oldReader.join(2500);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            if (generationNow != generation) return;
+        synchronized (lifecycleLock) {
+            final Thread oldReader = reader;
+            final Thread oldStart = startThread;
+            stopVpnLocked();
+            registerNetworkCallback();
+            startInForegroundSafe("Reiniciando", "Aplicando a seleção de apps...");
+            final int generationNow = generation;
             stopping = false;
-            startVpn(generationNow);
-        }, "snoop-vpn-restart").start();
+            starting = true;
+            startThread = new Thread(() -> {
+                joinQuietly(oldReader, 2500);
+                joinQuietly(oldStart, 15000);
+                synchronized (lifecycleLock) {
+                    if (generationNow != generation || stopping) {
+                        if (generationNow == generation) starting = false;
+                        return;
+                    }
+                }
+                startVpn(generationNow);
+            }, "snoop-vpn-restart");
+            startThread.start();
+        }
     }
-
     private void loadBlocklist() throws IOException {
         HashSet<String> domains = new HashSet<>(220000);
         loadDomainsAsset(domains, "snoop-dns.txt");
@@ -662,16 +760,16 @@ public class BlockerVpnService extends VpnService {
                 getAssets().open(asset), StandardCharsets.UTF_8), 65536)) {
             String line;
             while ((line = reader.readLine()) != null) {
-                line = line.trim().toLowerCase(Locale.US);
+                line = line.trim();
                 if (line.isEmpty() || line.startsWith("#")) continue;
-                if (line.endsWith(".")) line = line.substring(0, line.length() - 1);
-                if (!line.isEmpty()) domains.add(line);
+                String domain = normalizeDomain(line);
+                if (domain != null) domains.add(domain);
             }
         }
     }
 
     private void registerNetworkCallback() {
-        if (connectivityManager == null) return;
+        if (connectivityManager == null || networkCallback != null) return;
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
@@ -695,7 +793,7 @@ public class BlockerVpnService extends VpnService {
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
                     .build();
             connectivityManager.registerNetworkCallback(request, networkCallback);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "Não foi possível acompanhar mudanças de rede", e);
             networkCallback = null;
         }
@@ -705,7 +803,7 @@ public class BlockerVpnService extends VpnService {
         if (connectivityManager == null || networkCallback == null) return;
         try {
             connectivityManager.unregisterNetworkCallback(networkCallback);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
         networkCallback = null;
     }
@@ -719,7 +817,7 @@ public class BlockerVpnService extends VpnService {
         DnsUpstream dns = chooseUpstreamDns();
         upstreamLabel = labelFor(dns);
         if (dns != null) {
-            Log.i(TAG, "DNS upstream atualizado: " + dns.dns.getHostAddress());
+            Log.i(TAG, "DNS upstream atualizado");
         }
     }
 
@@ -957,7 +1055,7 @@ public class BlockerVpnService extends VpnService {
                 }
                 dispatch(sessionNow, Arrays.copyOf(packet, length));
             }
-        } catch (IOException e) {
+        } catch (Throwable e) {
             if (session == sessionNow && running && !stopping) {
                 Log.e(TAG, "Leitura da VPN terminou", e);
                 lastError = "A VPN foi interrompida pelo Android.";
@@ -966,15 +1064,25 @@ public class BlockerVpnService extends VpnService {
             // So a sessao que ainda esta no ar pode derrubar o servico. Um leitor
             // antigo que acordou depois do restart nao pode fechar o tun novo.
             if (session == sessionNow) {
-                running = false;
-                startedAt = 0;
-                closeTun();
-                prefs.edit().putBoolean("running", false).apply();
+                synchronized (lifecycleLock) {
+                    running = false;
+                    starting = false;
+                    startedAt = 0;
+                    upstreamLabel = null;
+                    upstreamDns = null;
+                    upstreamCandidates = Collections.emptyList();
+                    failedUpstream = null;
+                    closeTun();
+                }
+                if (prefs != null) prefs.edit().putBoolean("running", false).apply();
                 try {
                     stopForeground(STOP_FOREGROUND_REMOVE);
-                } catch (Exception ignored) {
+                } catch (Throwable ignored) {
                 }
-                stopSelf();
+                try {
+                    stopSelf();
+                } catch (Throwable ignored) {
+                }
             }
         }
     }
@@ -1007,7 +1115,7 @@ public class BlockerVpnService extends VpnService {
             }
         } catch (IOException ignored) {
             // Sessao encerrando: o proximo pacote ja usa o tun novo.
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "Falha ao responder consulta DNS", e);
         }
     }
@@ -1019,8 +1127,10 @@ public class BlockerVpnService extends VpnService {
             thread.setDaemon(true);
             return thread;
         };
-        workers = new ThreadPoolExecutor(2, 4, 30, TimeUnit.SECONDS,
+        ThreadPoolExecutor pool = new ThreadPoolExecutor(4, 4, 30, TimeUnit.SECONDS,
                 new ArrayBlockingQueue<>(128), factory);
+        pool.allowCoreThreadTimeOut(true);
+        workers = pool;
     }
 
     private void stopWorkers() {
@@ -1043,13 +1153,16 @@ public class BlockerVpnService extends VpnService {
         if (ihl < 20 || length < ihl + 8) return null;
         if ((packet[9] & 0xFF) != 17) return null;
 
+        int fragment = ((packet[6] & 0xFF) << 8) | (packet[7] & 0xFF);
+        if ((fragment & 0x3FFF) != 0) return null;
+        if (!isVirtualDnsV4Destination(packet)) return null;
         int totalLength = ((packet[2] & 0xFF) << 8) | (packet[3] & 0xFF);
-        int end = totalLength > 0 ? Math.min(length, totalLength) : length;
-        if (end < ihl + 8) return null;
+        if (totalLength < ihl + 8 || totalLength > length) return null;
+        int end = totalLength;
 
         int srcPort = ((packet[ihl] & 0xFF) << 8) | (packet[ihl + 1] & 0xFF);
         int dstPort = ((packet[ihl + 2] & 0xFF) << 8) | (packet[ihl + 3] & 0xFF);
-        if (dstPort != 53) return null;
+        if (dstPort != 53 || srcPort == 0) return null;
 
         int udpLength = ((packet[ihl + 4] & 0xFF) << 8) | (packet[ihl + 5] & 0xFF);
         int dnsLength = udpLength - 8;
@@ -1064,8 +1177,9 @@ public class BlockerVpnService extends VpnService {
 
     private byte[] handleIpv6Packet(byte[] packet, int length) {
         if (length < 48) return null;
+        if (!isVirtualDnsV6Destination(packet)) return null;
         int payloadLength = ((packet[4] & 0xFF) << 8) | (packet[5] & 0xFF);
-        if (payloadLength == 0) return null;
+        if (payloadLength == 0 || 40 + payloadLength > length) return null;
         int end = Math.min(length, 40 + payloadLength);
         int nextHeader = packet[6] & 0xFF;
         int offset = 40;
@@ -1087,7 +1201,7 @@ public class BlockerVpnService extends VpnService {
 
         int srcPort = ((packet[offset] & 0xFF) << 8) | (packet[offset + 1] & 0xFF);
         int dstPort = ((packet[offset + 2] & 0xFF) << 8) | (packet[offset + 3] & 0xFF);
-        if (dstPort != 53) return null;
+        if (dstPort != 53 || srcPort == 0) return null;
 
         int udpLength = ((packet[offset + 4] & 0xFF) << 8)
                 | (packet[offset + 5] & 0xFF);
@@ -1099,6 +1213,26 @@ public class BlockerVpnService extends VpnService {
         byte[] answer = handleDnsQuery(dns);
         if (answer == null) return null;
         return buildIpv6ResponsePacket(packet, srcPort, answer);
+    }
+
+    private static boolean isVirtualDnsV4Destination(byte[] packet) {
+        return packet.length >= 20
+                && (packet[16] & 0xFF) == 10
+                && (packet[17] & 0xFF) == 111
+                && (packet[18] & 0xFF) == 222
+                && (packet[19] & 0xFF) == 1;
+    }
+
+    private static boolean isVirtualDnsV6Destination(byte[] packet) {
+        if (packet.length < 40) return false;
+        byte[] expected = {
+                (byte) 0xfd, 0x10, 0x01, 0x11, 0x02, 0x22,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+        };
+        for (int i = 0; i < expected.length; i++) {
+            if (packet[24 + i] != expected[i]) return false;
+        }
+        return true;
     }
 
     private byte[] handleDnsQuery(byte[] dns) {
@@ -1124,7 +1258,7 @@ public class BlockerVpnService extends VpnService {
         if (cnameTarget != null) {
             blockedQueries.incrementAndGet();
             recordBlocked(query.name);
-            Log.i(TAG, "CNAME bloqueado: " + query.name + " -> " + cnameTarget);
+            Log.i(TAG, "CNAME bloqueado");
             maybeUpdateNotification();
             return errorResponse(dns, query, 3);
         }
@@ -1305,10 +1439,41 @@ public class BlockerVpnService extends VpnService {
         if (value == null) return null;
         String domain = value.trim().toLowerCase(Locale.US);
         while (domain.endsWith(".")) domain = domain.substring(0, domain.length() - 1);
-        if (domain.isEmpty() || domain.indexOf('.') < 0) return null;
+        if (domain.isEmpty() || domain.length() > 253 || domain.indexOf('.') < 0) return null;
+        boolean ascii = true;
+        for (int i = 0; i < domain.length(); i++) {
+            char c = domain.charAt(i);
+            if (c > 127) {
+                ascii = false;
+                break;
+            }
+            if (c <= 32 || c == 127) return null;
+        }
+        if (!ascii) {
+            try {
+                domain = IDN.toASCII(domain, IDN.ALLOW_UNASSIGNED)
+                        .toLowerCase(Locale.US);
+            } catch (IllegalArgumentException e) {
+                return null;
+            }
+        }
+        if (domain.length() > 253) return null;
+        String[] labels = domain.split("\\.", -1);
+        if (labels.length < 2) return null;
+        for (String label : labels) {
+            if (label.isEmpty() || label.length() > 63
+                    || label.startsWith("-") || label.endsWith("-")) {
+                return null;
+            }
+            for (int i = 0; i < label.length(); i++) {
+                char c = label.charAt(i);
+                boolean ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+                        || c == '-' || c == '_';
+                if (!ok) return null;
+            }
+        }
         return domain;
     }
-
     private DnsQuery parseQuery(byte[] dns) {
         if (dns.length < 12) return null;
         int flags = ((dns[2] & 0xFF) << 8) | (dns[3] & 0xFF);
@@ -1324,15 +1489,20 @@ public class BlockerVpnService extends VpnService {
             if (labelLength == 0) break;
             if ((labelLength & 0xC0) != 0 || labelLength > 63 || position + labelLength > dns.length) return null;
             if (name.length() > 0) name.append('.');
+            if (name.length() + labelLength > 253) return null;
             for (int i = 0; i < labelLength; i++) {
-                char c = (char) (dns[position++] & 0xFF);
-                name.append(Character.toLowerCase(c));
+                int c = dns[position++] & 0xFF;
+                if (c < 33 || c > 126) return null;
+                name.append(Character.toLowerCase((char) c));
             }
         }
         if (position + 4 > dns.length || name.length() == 0) return null;
         int qtype = ((dns[position] & 0xFF) << 8) | (dns[position + 1] & 0xFF);
+        int qclass = ((dns[position + 2] & 0xFF) << 8) | (dns[position + 3] & 0xFF);
         position += 4;
-        return new DnsQuery(name.toString(), position, qtype);
+        String normalized = normalizeDomain(name.toString());
+        if (normalized == null) return null;
+        return new DnsQuery(normalized, position, qtype, qclass);
     }
 
     private byte[] errorResponse(byte[] query, DnsQuery parsed, int rcode) {
@@ -1487,49 +1657,132 @@ public class BlockerVpnService extends VpnService {
         return null;
     }
 
- private byte[] queryUpstream(byte[] query, DnsUpstream candidate, int timeoutMs) {
+    private byte[] queryUpstream(byte[] query, DnsUpstream candidate, int timeoutMs) {
         if (candidate == null || candidate.dns == null) return null;
         DatagramSocket socket = null;
         try {
             socket = openDnsSocket(candidate);
             if (socket == null) return null;
-            // O socket protegido sai pela rede padrao do aparelho, exatamente como o
-            // resolvedor do sistema. Fixar em uma rede especifica (bindSocket) falha
-            // com EPERM em parte dos aparelhos quando ja existe VPN ativa; antes isso
-            // abortava a consulta e derrubava o DNS de TODOS os dominios liberados.
             if (!protect(socket)) {
                 Log.w(TAG, "Não foi possível proteger o socket de DNS");
                 return null;
             }
-            socket.setSoTimeout(timeoutMs);
-            DatagramPacket request = new DatagramPacket(query, query.length, candidate.dns, 53);
+            socket.connect(candidate.dns, 53);
+            byte[] outgoing = capEdnsUdpSize(query, 1232);
+            DatagramPacket request = new DatagramPacket(
+                    outgoing, outgoing.length, candidate.dns, 53);
             socket.send(request);
-            byte[] buffer = new byte[4096];
-            DatagramPacket response = new DatagramPacket(buffer, buffer.length);
-            socket.receive(response);
-            return Arrays.copyOf(buffer, response.getLength());
-        } catch (Exception e) {
-            Log.w(TAG, "DNS upstream não respondeu (" + candidate.dns.getHostAddress() + "): "
-                    + e.getMessage());
+            long deadline = SystemClock.elapsedRealtime() + timeoutMs;
+            byte[] buffer = new byte[8192];
+            while (true) {
+                long remaining = deadline - SystemClock.elapsedRealtime();
+                if (remaining <= 0) return null;
+                socket.setSoTimeout((int) Math.max(1, remaining));
+                DatagramPacket response = new DatagramPacket(buffer, buffer.length);
+                try {
+                    socket.receive(response);
+                } catch (SocketTimeoutException timeout) {
+                    return null;
+                }
+                int length = response.getLength();
+                if (length > 4096) continue;
+                byte[] answer = Arrays.copyOf(buffer, length);
+                int validation = validateUpstreamResponse(query, answer);
+                if (validation > 0) return answer;
+                if (validation < 0) return null;
+                // Resposta invalida ou de outra consulta: descarta e espera a
+                // correta ate o timeout, sem aceitar spoof/lixo como resposta.
+            }
+        } catch (Throwable e) {
+            Log.w(TAG, "DNS upstream nao respondeu");
             return null;
         } finally {
-            if (socket != null) socket.close();
+            if (socket != null) {
+                try {
+                    socket.close();
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
+    /** 1 = valida, 0 = descartar e aguardar, -1 = valida mas truncada. */
+    private int validateUpstreamResponse(byte[] query, byte[] response) {
+        if (query.length < 12 || response.length < 12 || response.length > 4096) return 0;
+        if (response[0] != query[0] || response[1] != query[1]) return 0;
+        int flags = ((response[2] & 0xFF) << 8) | (response[3] & 0xFF);
+        int queryFlags = ((query[2] & 0xFF) << 8) | (query[3] & 0xFF);
+        if ((flags & 0x8000) == 0) return 0;
+        if (((flags >> 11) & 0x0F) != ((queryFlags >> 11) & 0x0F)) return 0;
+        int questions = ((response[4] & 0xFF) << 8) | (response[5] & 0xFF);
+        if (questions != 1) return 0;
+        DnsQuery expected = parseQuery(query);
+        DnsName actual = readDnsName(response, 12);
+        if (expected == null || actual == null) return 0;
+        String actualName = normalizeDomain(actual.name);
+        if (actualName == null || !actualName.equals(expected.name)) return 0;
+        int position = actual.nextOffset;
+        if (position + 4 > response.length) return 0;
+        int qtype = ((response[position] & 0xFF) << 8) | (response[position + 1] & 0xFF);
+        int qclass = ((response[position + 2] & 0xFF) << 8) | (response[position + 3] & 0xFF);
+        if (qtype != expected.type || qclass != expected.dnsClass) return 0;
+        if ((flags & 0x0200) != 0) return -1;
+        return 1;
+    }
+
+    private byte[] capEdnsUdpSize(byte[] query, int maxUdpSize) {
+        byte[] outgoing = Arrays.copyOf(query, query.length);
+        if (outgoing.length < 12) return outgoing;
+        int questions = ((outgoing[4] & 0xFF) << 8) | (outgoing[5] & 0xFF);
+        int answers = ((outgoing[6] & 0xFF) << 8) | (outgoing[7] & 0xFF);
+        int authorities = ((outgoing[8] & 0xFF) << 8) | (outgoing[9] & 0xFF);
+        int additionals = ((outgoing[10] & 0xFF) << 8) | (outgoing[11] & 0xFF);
+        if (questions > 4 || answers > 256 || authorities > 256 || additionals > 256) {
+            return outgoing;
+        }
+        int position = 12;
+        for (int i = 0; i < questions; i++) {
+            DnsName name = readDnsName(outgoing, position);
+            if (name == null) return outgoing;
+            position = name.nextOffset + 4;
+            if (position > outgoing.length) return outgoing;
+        }
+        int records = answers + authorities + additionals;
+        for (int i = 0; i < records; i++) {
+            DnsName name = readDnsName(outgoing, position);
+            if (name == null) return outgoing;
+            position = name.nextOffset;
+            if (position + 10 > outgoing.length) return outgoing;
+            int type = ((outgoing[position] & 0xFF) << 8)
+                    | (outgoing[position + 1] & 0xFF);
+            int dataLength = ((outgoing[position + 8] & 0xFF) << 8)
+                    | (outgoing[position + 9] & 0xFF);
+            if (type == 41) {
+                int udpSize = ((outgoing[position + 2] & 0xFF) << 8)
+                        | (outgoing[position + 3] & 0xFF);
+                if (udpSize > maxUdpSize) {
+                    outgoing[position + 2] = (byte) (maxUdpSize >> 8);
+                    outgoing[position + 3] = (byte) maxUdpSize;
+                }
+            }
+            position += 10 + dataLength;
+            if (position > outgoing.length) return outgoing;
+        }
+        return outgoing;
+    }
     private DatagramSocket openDnsSocket(DnsUpstream candidate) {
         if (candidate.dns instanceof Inet6Address) {
             try {
                 DatagramChannel channel = DatagramChannel.open(StandardProtocolFamily.INET6);
                 return channel.socket();
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Log.w(TAG, "IPv6 indisponivel para o DNS upstream", e);
                 return null;
             }
         }
         try {
             return new DatagramSocket();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "Não foi possível abrir socket de DNS", e);
             return null;
         }
@@ -1636,9 +1889,7 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void updateNotification(String title, String text) {
-        if (notificationManager != null) {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification(title, text));
-        }
+        notifySafe(title, text);
     }
 
     private Notification buildNotification(String title, String text) {
@@ -1689,28 +1940,37 @@ public class BlockerVpnService extends VpnService {
 
     /** Mantém o atalho fixo da barra coerente com o estado da proteção. */
     public static void syncShortcut(Context context) {
-        if (context == null) return;
-        NotificationManager manager =
-                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null) return;
-        boolean visible = !isRunning() && !notificationsSilent(context) && shortcutAllowed(manager);
-        if (!visible) {
-            manager.cancel(SHORTCUT_NOTIFICATION_ID);
-            return;
+        try {
+            if (context == null) return;
+            NotificationManager manager =
+                    (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            boolean visible = !isRunning() && !starting
+                    && !notificationsSilent(context) && shortcutAllowed(manager);
+            if (!visible) {
+                manager.cancel(SHORTCUT_NOTIFICATION_ID);
+                return;
+            }
+            manager.notify(SHORTCUT_NOTIFICATION_ID,
+                    buildShortcut(context, "Toque para ativar", false));
+        } catch (Throwable e) {
+            Log.w(TAG, "Nao foi possivel sincronizar o atalho");
         }
-        manager.notify(SHORTCUT_NOTIFICATION_ID, buildShortcut(context, "Toque para ativar", false));
     }
-
     /** Atalho em modo de aviso: o toque abre o app para o usuário resolver o problema. */
     public static void postShortcutAttention(Context context) {
-        if (context == null) return;
-        NotificationManager manager =
-                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null || notificationsSilent(context) || !shortcutAllowed(manager)) return;
-        manager.notify(SHORTCUT_NOTIFICATION_ID,
-                buildShortcut(context, "Toque para abrir o app", true));
+        try {
+            if (context == null) return;
+            NotificationManager manager =
+                    (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null || notificationsSilent(context)
+                    || !shortcutAllowed(manager)) return;
+            manager.notify(SHORTCUT_NOTIFICATION_ID,
+                    buildShortcut(context, "Toque para abrir o app", true));
+        } catch (Throwable e) {
+            Log.w(TAG, "Nao foi possivel publicar o atalho de aviso");
+        }
     }
-
     public static boolean notificationsSilent(Context context) {
         if (context == null) return false;
         SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -1796,8 +2056,12 @@ public class BlockerVpnService extends VpnService {
     }
 
     private void stopVpn() {
-        // Invalida qualquer start em andamento: ele para nos checkpoints de
-        // aborted() em vez de religar a VPN logo depois desta parada.
+        synchronized (lifecycleLock) {
+            stopVpnLocked();
+        }
+    }
+
+    private void stopVpnLocked() {
         generation++;
         stopping = true;
         running = false;
@@ -1808,16 +2072,25 @@ public class BlockerVpnService extends VpnService {
             reader.interrupt();
             reader = null;
         }
+        if (startThread != null && startThread != Thread.currentThread()) {
+            startThread.interrupt();
+        }
         blockedQueries.set(0);
         totalQueries.set(0);
         startedAt = 0;
+        upstreamLabel = null;
+        upstreamDns = null;
+        upstreamCandidates = Collections.emptyList();
+        failedUpstream = null;
+        failedUpstreamAt = 0;
+        clearBlockedHistory();
+        clearAllowedHistory();
         if (prefs != null) prefs.edit().putBoolean("running", false).apply();
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
-
     private void closeTun() {
         // Zera a sessao antes de fechar: qualquer resposta que ainda esteja
         // rodando no pool ve session != sessionNow e nao escreve no tun morto.
@@ -1826,15 +2099,15 @@ public class BlockerVpnService extends VpnService {
         if (current != null) {
             try {
                 current.in.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
             try {
                 current.out.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
             try {
                 current.tun.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
         }
         ParcelFileDescriptor pending = tun;
@@ -1842,29 +2115,45 @@ public class BlockerVpnService extends VpnService {
         if (pending != null) {
             try {
                 pending.close();
-            } catch (IOException ignored) {
+            } catch (Throwable ignored) {
             }
         }
     }
 
     @Override
     public void onRevoke() {
-        if (prefs != null) {
-            prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
+        try {
+            if (prefs != null) {
+                prefs.edit().putBoolean(KEY_AUTO_START, false).apply();
+            }
+            stopVpn();
+            syncShortcut(this);
+            stopSelf();
+        } catch (Throwable e) {
+            Log.w(TAG, "Falha ao encerrar VPN revogada");
+        } finally {
+            try {
+                super.onRevoke();
+            } catch (Throwable ignored) {
+            }
         }
-        stopVpn();
-        syncShortcut(this);
-        stopSelf();
-        super.onRevoke();
     }
 
     @Override
     public void onDestroy() {
-        stopVpn();
-        stopWorkers();
-        super.onDestroy();
+        try {
+            stopVpn();
+        } catch (Throwable ignored) {
+        }
+        try {
+            stopWorkers();
+        } catch (Throwable ignored) {
+        }
+        try {
+            super.onDestroy();
+        } catch (Throwable ignored) {
+        }
     }
-
     private static final class DnsUpstream {
         final Network network;
         final InetAddress dns;
@@ -1893,11 +2182,13 @@ public class BlockerVpnService extends VpnService {
         final String name;
         final int questionEnd;
         final int type;
+        final int dnsClass;
 
-        DnsQuery(String name, int questionEnd, int type) {
+        DnsQuery(String name, int questionEnd, int type, int dnsClass) {
             this.name = name;
             this.questionEnd = questionEnd;
             this.type = type;
+            this.dnsClass = dnsClass;
         }
     }
 }

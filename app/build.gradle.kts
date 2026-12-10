@@ -28,18 +28,26 @@ android {
     }
 
     signingConfigs {
-        create("release") {
-            storeFile = file(keystoreProperties["storeFile"] as String)
-            storePassword = keystoreProperties["storePassword"] as String
-            keyAlias = keystoreProperties["keyAlias"] as String
-            keyPassword = keystoreProperties["keyPassword"] as String
+        val storeFilePath = keystoreProperties.getProperty("storeFile")
+        val storePasswordValue = keystoreProperties.getProperty("storePassword")
+        val keyAliasValue = keystoreProperties.getProperty("keyAlias")
+        val keyPasswordValue = keystoreProperties.getProperty("keyPassword")
+        if (!storeFilePath.isNullOrBlank() && !storePasswordValue.isNullOrBlank()
+            && !keyAliasValue.isNullOrBlank() && !keyPasswordValue.isNullOrBlank()
+            && file(storeFilePath).isFile) {
+            create("release") {
+                storeFile = file(storeFilePath)
+                storePassword = storePasswordValue
+                keyAlias = keyAliasValue
+                keyPassword = keyPasswordValue
+            }
         }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            signingConfigs.findByName("release")?.let { signingConfig = it }
         }
     }
 

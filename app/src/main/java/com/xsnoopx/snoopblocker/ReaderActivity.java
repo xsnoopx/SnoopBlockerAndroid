@@ -9,17 +9,25 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.net.http.SslError;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
+import android.webkit.SslErrorHandler;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
@@ -55,12 +63,20 @@ public class ReaderActivity extends Activity {
     private static final Pattern URL_PATTERN =
             Pattern.compile("https?://[^\\s<>\"']+", Pattern.CASE_INSENSITIVE);
     private static final String TRAILING = ".,;:!?)]}'\"";
+    private static final Pattern DOMAIN_PATTERN = Pattern.compile(
+            "(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}(?:/[^\\s<>\"']*)?",
+            Pattern.CASE_INSENSITIVE);
+    private static final String STATE_URL_INPUT = "reader_url_input";
+    private static final String STATE_EMPTY_VISIBLE = "reader_empty_visible";
 
     private WebView web;
     private ProgressBar progress;
     private TextView titleView;
     private LinearLayout empty;
     private EditText urlInput;
+    private LinearLayout errorBar;
+    private TextView errorText;
+    private String lastUrl;
     private String fixJs;
     private String wrappedFix;
 
@@ -70,28 +86,72 @@ public class ReaderActivity extends Activity {
         Window window = getWindow();
         window.setStatusBarColor(BG);
         window.setNavigationBarColor(BG);
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+        }
         buildUi();
         setupWebView();
-        handleIntent(getIntent());
+        String intentUrl = extractUrl(getIntent());
+        if (intentUrl != null) {
+            loadUrl(intentUrl);
+        } else if (savedInstanceState != null) {
+            if (urlInput != null) {
+                urlInput.setText(savedInstanceState.getString(STATE_URL_INPUT, ""));
+            }
+            boolean restored = web != null && web.restoreState(savedInstanceState) != null;
+            if (restored && !savedInstanceState.getBoolean(STATE_EMPTY_VISIBLE, false)) {
+                showWeb();
+            } else {
+                showEmpty();
+            }
+        } else {
+            showEmpty();
+        }
     }
 
     private void buildUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int top;
+            int bottom;
+            int left;
+            int right;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                top = bars.top;
+                bottom = Math.max(bars.bottom, ime.bottom);
+                left = bars.left;
+                right = bars.right;
+            } else {
+                top = insets.getSystemWindowInsetTop();
+                bottom = insets.getSystemWindowInsetBottom();
+                left = insets.getSystemWindowInsetLeft();
+                right = insets.getSystemWindowInsetRight();
+            }
+            view.setPadding(left, top, right, bottom);
+            return insets;
+        });
         setContentView(root);
+        root.requestApplyInsets();
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
         bar.setGravity(Gravity.CENTER_VERTICAL);
         bar.setPadding(dp(6), dp(6), dp(6), dp(6));
         root.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60)));
 
         TextView back = text("\u2039", 30, TEXT, false);
         back.setGravity(Gravity.CENTER);
+        back.setClickable(true);
+        back.setFocusable(true);
+        back.setContentDescription("Voltar");
         back.setOnClickListener(v -> goBackOrFinish());
-        bar.addView(back, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        bar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         titleView = text("Leitor Snoop", 16, TEXT, true);
         titleView.setSingleLine(true);
@@ -103,10 +163,11 @@ public class ReaderActivity extends Activity {
 
         TextView reload = text("\u21bb", 22, ACCENT, false);
         reload.setGravity(Gravity.CENTER);
-        reload.setOnClickListener(v -> {
-            if (web != null) web.reload();
-        });
-        bar.addView(reload, new LinearLayout.LayoutParams(dp(44), dp(44)));
+        reload.setClickable(true);
+        reload.setFocusable(true);
+        reload.setContentDescription("Recarregar página");
+        reload.setOnClickListener(v -> reloadPage());
+        bar.addView(reload, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -114,6 +175,28 @@ public class ReaderActivity extends Activity {
         progress.setVisibility(View.GONE);
         root.addView(progress, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3)));
+
+        errorBar = new LinearLayout(this);
+        errorBar.setOrientation(LinearLayout.HORIZONTAL);
+        errorBar.setGravity(Gravity.CENTER_VERTICAL);
+        errorBar.setPadding(dp(12), dp(6), dp(8), dp(6));
+        errorBar.setBackgroundColor(CARD);
+        errorBar.setVisibility(View.GONE);
+        root.addView(errorBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        errorText = text("", 13, TEXT, false);
+        errorBar.addView(errorText, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView retry = text("Tentar de novo", 13, ACCENT, true);
+        retry.setGravity(Gravity.CENTER);
+        retry.setMinHeight(dp(48));
+        retry.setPadding(dp(12), 0, dp(12), 0);
+        retry.setClickable(true);
+        retry.setFocusable(true);
+        retry.setContentDescription("Tentar abrir a página de novo");
+        retry.setOnClickListener(v -> reloadPage());
+        errorBar.addView(retry, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)));
 
         FrameLayout content = new FrameLayout(this);
         root.addView(content, new LinearLayout.LayoutParams(
@@ -157,6 +240,17 @@ public class ReaderActivity extends Activity {
         urlInput.setTextSize(14);
         urlInput.setBackground(rounded(CARD, BORDER, 12));
         urlInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        urlInput.setMinHeight(dp(48));
+        urlInput.setImeOptions(EditorInfo.IME_ACTION_GO);
+        urlInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_GO
+                    || (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == KeyEvent.ACTION_DOWN)) {
+                loadUrl(urlInput.getText().toString());
+                return true;
+            }
+            return false;
+        });
         LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -167,6 +261,10 @@ public class ReaderActivity extends Activity {
         open.setGravity(Gravity.CENTER);
         open.setBackground(rounded(ACCENT, 0, 12));
         open.setPadding(dp(16), dp(13), dp(16), dp(13));
+        open.setMinHeight(dp(48));
+        open.setClickable(true);
+        open.setFocusable(true);
+        open.setContentDescription("Abrir link");
         open.setOnClickListener(v -> loadUrl(urlInput.getText().toString()));
         empty.addView(open, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -197,23 +295,45 @@ public class ReaderActivity extends Activity {
         cookies.setAcceptThirdPartyCookies(web, false);
         WebView.setWebContentsDebuggingEnabled(false);
 
+        web.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) ->
+                Toast.makeText(this, "Downloads não são abertos no leitor.",
+                        Toast.LENGTH_SHORT).show());
+
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 String scheme = uri.getScheme();
-                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+                if ("https".equalsIgnoreCase(scheme)) {
                     return false;
+                }
+                if ("http".equalsIgnoreCase(scheme)) {
+                    Uri secure = uri.buildUpon().scheme("https").build();
+                    if (isHttpsUrl(secure.toString())) {
+                        view.loadUrl(secure.toString());
+                    } else {
+                        showError("Endereço inseguro bloqueado.");
+                    }
+                    return true;
+                }
+                if (!request.hasGesture() || !isAllowedExternalScheme(scheme)) {
+                    Toast.makeText(ReaderActivity.this,
+                            "Link externo bloqueado.", Toast.LENGTH_SHORT).show();
+                    return true;
                 }
                 try {
                     startActivity(new Intent(Intent.ACTION_VIEW, uri));
-                } catch (Exception ignored) {
+                } catch (Exception e) {
+                    Toast.makeText(ReaderActivity.this,
+                            "Nenhum aplicativo pode abrir este link.", Toast.LENGTH_SHORT).show();
                 }
                 return true;
             }
 
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                lastUrl = url;
+                hideError();
                 progress.setVisibility(View.VISIBLE);
                 progress.setProgress(5);
                 injectFix();
@@ -237,9 +357,26 @@ public class ReaderActivity extends Activity {
             public void onReceivedError(WebView view, WebResourceRequest request,
                                         WebResourceError error) {
                 if (request.isForMainFrame()) {
-                    Toast.makeText(ReaderActivity.this,
-                            "Não foi possível abrir a página.", Toast.LENGTH_SHORT).show();
+                    progress.setVisibility(View.GONE);
+                    showError("Não foi possível abrir a página.");
                 }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                            WebResourceResponse errorResponse) {
+                if (request.isForMainFrame() && errorResponse.getStatusCode() >= 400) {
+                    showError("A página respondeu com erro "
+                            + errorResponse.getStatusCode() + ".");
+                }
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler,
+                                           SslError error) {
+                handler.cancel();
+                progress.setVisibility(View.GONE);
+                showError("Certificado de segurança inválido. Página bloqueada.");
             }
         });
 
@@ -248,6 +385,16 @@ public class ReaderActivity extends Activity {
             public void onProgressChanged(WebView view, int newProgress) {
                 progress.setProgress(newProgress);
                 progress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView webView,
+                                             ValueCallback<Uri[]> filePathCallback,
+                                             FileChooserParams fileChooserParams) {
+                Toast.makeText(ReaderActivity.this,
+                        "Envio de arquivos não é suportado no leitor.",
+                        Toast.LENGTH_SHORT).show();
+                return false;
             }
 
             @Override
@@ -297,15 +444,6 @@ public class ReaderActivity extends Activity {
         }
     }
 
-    private void handleIntent(Intent intent) {
-        String url = extractUrl(intent);
-        if (url == null) {
-            showEmpty();
-            return;
-        }
-        loadUrl(url);
-    }
-
     private String extractUrl(Intent intent) {
         if (intent == null) return null;
         if (Intent.ACTION_SEND.equals(intent.getAction())) {
@@ -316,24 +454,30 @@ public class ReaderActivity extends Activity {
             if (!TextUtils.isEmpty(text)) {
                 Matcher matcher = URL_PATTERN.matcher(text);
                 if (matcher.find()) {
-                    return trimUrl(matcher.group());
+                    return normalizeUrl(matcher.group());
+                }
+                Matcher domainMatcher = DOMAIN_PATTERN.matcher(text);
+                if (domainMatcher.find()) {
+                    return normalizeUrl(domainMatcher.group());
                 }
             }
         }
         Uri data = intent.getData();
-        if (data != null && isHttpUrl(data.toString())) {
-            return data.toString();
+        if (data != null) {
+            return normalizeUrl(data.toString());
         }
         return null;
     }
 
     private void loadUrl(String raw) {
-        String url = trimUrl(raw);
-        if (!isHttpUrl(url)) {
-            Toast.makeText(this, "Link inválido. Use um endereço http ou https.",
+        String url = normalizeUrl(raw);
+        if (!isHttpsUrl(url)) {
+            Toast.makeText(this, "Link inválido. Use um endereço https ou um domínio.",
                     Toast.LENGTH_SHORT).show();
             return;
         }
+        lastUrl = url;
+        hideError();
         hideKeyboard();
         if (urlInput != null) urlInput.clearFocus();
         showWeb();
@@ -362,16 +506,63 @@ public class ReaderActivity extends Activity {
         if (web != null) web.setVisibility(View.VISIBLE);
     }
 
-    private boolean isHttpUrl(String url) {
+    private String normalizeUrl(String raw) {
+        String value = trimUrl(raw);
+        if (TextUtils.isEmpty(value) || value.contains(" ")) return null;
+        String lower = value.toLowerCase();
+        if (lower.startsWith("http://")) {
+            value = "https://" + value.substring(7);
+        } else if (!lower.contains("://")) {
+            value = "https://" + value;
+        }
+        return isHttpsUrl(value) ? value : null;
+    }
+
+    private boolean isHttpsUrl(String url) {
         if (TextUtils.isEmpty(url)) return false;
         try {
             Uri uri = Uri.parse(url);
-            String scheme = uri.getScheme();
-            return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
-                    && !TextUtils.isEmpty(uri.getHost());
+            String host = uri.getHost();
+            return "https".equalsIgnoreCase(uri.getScheme())
+                    && !TextUtils.isEmpty(host)
+                    && host.contains(".")
+                    && TextUtils.isEmpty(uri.getUserInfo());
         } catch (Exception e) {
             return false;
         }
+    }
+
+    private boolean isAllowedExternalScheme(String scheme) {
+        return "mailto".equalsIgnoreCase(scheme)
+                || "tel".equalsIgnoreCase(scheme)
+                || "sms".equalsIgnoreCase(scheme)
+                || "smsto".equalsIgnoreCase(scheme)
+                || "geo".equalsIgnoreCase(scheme)
+                || "market".equalsIgnoreCase(scheme);
+    }
+
+    private void reloadPage() {
+        if (web == null) return;
+        hideError();
+        String current = web.getUrl();
+        if (!TextUtils.isEmpty(current) && !"about:blank".equals(current)) {
+            progress.setVisibility(View.VISIBLE);
+            web.reload();
+        } else if (!TextUtils.isEmpty(lastUrl)) {
+            loadUrl(lastUrl);
+        } else {
+            showEmpty();
+            Toast.makeText(this, "Cole um link para abrir.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void showError(String message) {
+        if (errorText != null) errorText.setText(message);
+        if (errorBar != null) errorBar.setVisibility(View.VISIBLE);
+    }
+
+    private void hideError() {
+        if (errorBar != null) errorBar.setVisibility(View.GONE);
     }
 
     private String trimUrl(String raw) {
@@ -421,6 +612,17 @@ public class ReaderActivity extends Activity {
     }
 
     @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (web != null) web.saveState(outState);
+        if (urlInput != null) {
+            outState.putString(STATE_URL_INPUT, urlInput.getText().toString());
+        }
+        outState.putBoolean(STATE_EMPTY_VISIBLE,
+                empty != null && empty.getVisibility() == View.VISIBLE);
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -443,7 +645,10 @@ public class ReaderActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (web != null) {
-            web.loadUrl("about:blank");
+            web.stopLoading();
+            ViewGroup parent = (ViewGroup) web.getParent();
+            if (parent != null) parent.removeView(web);
+            web.removeAllViews();
             web.destroy();
             web = null;
         }
