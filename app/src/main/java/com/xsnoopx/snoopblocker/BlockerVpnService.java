@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.ConnectivityManager;
@@ -670,17 +671,16 @@ public class BlockerVpnService extends VpnService {
         if (!exempt.isEmpty()) {
             // Nao usa addDisallowedApplication: em aparelhos reais, liberar um
             // app assim fez o DNS de todos os apps passar por fora da VPN.
-            // Em vez disso, inclui na VPN todos os apps com icone no launcher
-            // menos os liberados (mesmo caminho da lista de inclusao, que
-            // funciona). Apps instalados depois entram no proximo reinicio.
+            // Em vez disso, inclui na VPN todos os apps instalados menos os
+            // liberados (mesmo caminho da lista de inclusao, que funciona).
+            // So apps do launcher nao bastava: anuncios de alguns apps
+            // voltavam. Apps instalados depois entram no proximo reinicio.
             int applied = 0;
             HashSet<String> included = new HashSet<>();
-            Intent launcher = new Intent(Intent.ACTION_MAIN);
-            launcher.addCategory(Intent.CATEGORY_LAUNCHER);
-            List<ResolveInfo> resolved = getPackageManager().queryIntentActivities(launcher, 0);
-            for (ResolveInfo info : resolved) {
-                if (info.activityInfo == null) continue;
-                String packageName = info.activityInfo.packageName;
+            List<ApplicationInfo> installed =
+                    getPackageManager().getInstalledApplications(0);
+            for (ApplicationInfo info : installed) {
+                String packageName = info.packageName;
                 if (packageName == null || exempt.contains(packageName)
                         || !included.add(packageName)) continue;
                 try {
