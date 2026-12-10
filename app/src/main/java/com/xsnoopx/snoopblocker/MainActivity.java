@@ -646,7 +646,7 @@ public class MainActivity extends Activity {
         TextView domainsLabel = text("DOMÍNIOS NA LISTA", 9, MUTED, true);
         domainsLabel.setLetterSpacing(0.08f);
         domainsCard.addView(domainsLabel);
-        domainedValue = text(NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(206327), 30, TEXT, true);
+        domainedValue = text(NumberFormat.getIntegerInstance(new Locale("pt", "BR")).format(206534), 30, TEXT, true);
         domainedValue.setPadding(0, dp(5), 0, 0);
         domainsCard.addView(domainedValue);
 
@@ -715,7 +715,7 @@ public class MainActivity extends Activity {
         infoTitle.setLetterSpacing(0.14f);
         infoCard.addView(infoTitle);
         TextView infoBody = text(
-                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker. Nenhum tráfego é enviado para servidores meus. Domínios de anúncios e rastreadores são respondidos como inexistentes.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.\n\nAnúncio dentro de app: se ele já estava carregado antes de ligar a proteção, force a parada do app e abra de novo; o DNS só bloqueia consultas novas.\n\nSe o anúncio continuar, abra ÚLTIMAS CONSULTAS > Liberadas e toque em Bloquear no domínio que o app consultou ao exibir o anúncio.\n\nSe ainda aparecer anúncio no Chrome, desligue o DNS seguro dele: Configurações do Chrome > Privacidade e segurança > Usar DNS seguro.",
+                "A VPN é local: só as consultas DNS passam pelo Snoop Blocker e nenhum tráfego vai para servidores do autor. Domínios da lista são respondidos como inexistentes no aparelho. Com o DNS reforçado ligado (padrão, em DIAGNÓSTICO), as consultas liberadas pela lista local são enviadas ao AdGuard DNS público para uma segunda filtragem; se ele falhar, o app usa o DNS da rede e reservas públicas. Desligando o reforçado, as consultas liberadas usam só o DNS da rede/reservas.\n\nO bloqueio continua em segundo plano e a VPN é reativada depois que o aparelho reinicia.\n\nWi-Fi com portal de login (hotel, aeroporto, faculdade): desligue a proteção, conclua o login e ligue de novo. O Android não abre a página do portal enquanto uma VPN está ativa.\n\nAnúncio dentro de app: se ele já estava carregado antes de ligar a proteção, force a parada do app e abra de novo; o DNS só bloqueia consultas novas.\n\nSe o anúncio continuar, abra ÚLTIMAS CONSULTAS > Liberadas e toque em Bloquear no domínio que o app consultou ao exibir o anúncio.\n\nSe ainda aparecer anúncio no Chrome, desligue o DNS seguro dele: Configurações do Chrome > Privacidade e segurança > Usar DNS seguro.",
                 13, TEXT, false);
         infoBody.setPadding(0, dp(7), 0, 0);
         infoBody.setLineSpacing(dp(3), 1f);
@@ -743,7 +743,7 @@ public class MainActivity extends Activity {
         limitTitle.setPadding(0, dp(16), 0, 0);
         infoCard.addView(limitTitle);
         TextView limitBody = text(
-                "Bloqueio por domínio. Não remove anúncios internos do YouTube, nem anúncios servidos pelo mesmo domínio do site. Apps com DNS próprio (DoH) podem escapar. DNS privado do Android (Configurações > Rede > DNS privado) também pode passar por fora; use Automático ou Desativado. O Android mantém o ícone de VPN visível.",
+                "Bloqueio por domínio. Não remove anúncios internos do YouTube, nem anúncios servidos pelo mesmo domínio do site. Endpoints DoH públicos conhecidos são bloqueados, mas DoH com IP fixo ainda pode escapar. DNS privado do Android (Configurações > Rede > DNS privado) também pode passar por fora; use Automático ou Desativado. O Android mantém o ícone de VPN visível.",
                 13, MUTED, false);
         limitBody.setPadding(0, dp(7), 0, 0);
         limitBody.setLineSpacing(dp(3), 1f);
@@ -1676,6 +1676,47 @@ public class MainActivity extends Activity {
         description.setPadding(0, dp(6), 0, 0);
         description.setLineSpacing(dp(2), 1f);
         diagCard.addView(description);
+
+        Switch reinforcedSwitch = new Switch(this);
+        reinforcedSwitch.setText("DNS reforçado (AdGuard)");
+        reinforcedSwitch.setTextColor(TEXT);
+        reinforcedSwitch.setTextSize(14);
+        reinforcedSwitch.setPadding(0, dp(12), 0, 0);
+        ColorStateList reinforcedThumb = new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {-android.R.attr.state_checked}},
+                new int[]{ACCENT, Color.parseColor("#6D5A83")});
+        ColorStateList reinforcedTrack = new ColorStateList(
+                new int[][]{{android.R.attr.state_checked}, {-android.R.attr.state_checked}},
+                new int[]{Color.parseColor("#5B3C86"), Color.parseColor("#2B2038")});
+        reinforcedSwitch.setThumbTintList(reinforcedThumb);
+        reinforcedSwitch.setTrackTintList(reinforcedTrack);
+        reinforcedSwitch.setChecked(prefs.getBoolean(
+                BlockerVpnService.KEY_REINFORCED_DNS, true));
+        reinforcedSwitch.setContentDescription(
+                "Enviar consultas liberadas pela lista local ao AdGuard DNS público");
+        diagCard.addView(reinforcedSwitch);
+
+        TextView reinforcedHint = text(
+                "Ligado: o que a lista local libera vai ao AdGuard DNS público, com "
+                        + "fallback para o DNS da rede se ele falhar. Desligado: usa só "
+                        + "o DNS da rede e as reservas públicas.",
+                11, MUTED, false);
+        reinforcedHint.setPadding(0, dp(6), 0, 0);
+        reinforcedHint.setLineSpacing(dp(2), 1f);
+        diagCard.addView(reinforcedHint);
+
+        reinforcedSwitch.setOnCheckedChangeListener((buttonView, checked) -> {
+            prefs.edit().putBoolean(BlockerVpnService.KEY_REINFORCED_DNS, checked).apply();
+            if (BlockerVpnService.isRunning()) {
+                startService(new Intent(this, BlockerVpnService.class)
+                        .setAction(BlockerVpnService.ACTION_REFRESH_UPSTREAM));
+                reinforcedSwitch.postDelayed(this::refreshDiagnostics, 350);
+            }
+            Toast.makeText(this, checked
+                    ? "DNS reforçado ligado: consultas liberadas vão ao AdGuard."
+                    : "DNS reforçado desligado: usando o DNS da rede.",
+                    Toast.LENGTH_SHORT).show();
+        });
 
         diagnosticsQueries = diagnosticLine(diagCard);
         diagnosticsUpstream = diagnosticLine(diagCard);

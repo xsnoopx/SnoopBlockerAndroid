@@ -135,7 +135,7 @@
             android:fontFamily="sans-serif"
             android:includeFontPadding="false"
             android:maxLines="1"
-            android:text="206.327 domínios na lista"
+            android:text="206.534 domínios na lista"
             android:textColor="#82778F"
             android:textSize="8.5sp" />
 

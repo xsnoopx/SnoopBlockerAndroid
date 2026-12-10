@@ -2,6 +2,26 @@
 
 > Bloqueio de anúncios e rastreadores por VPN local (DNS), sem root.
 
+## Release 1.0.13 (em preparação)
+
+- Pacote: `com.xsnoopx.snoopblocker`
+- Versão: `1.0.13` (versionCode `21`)
+- Android mínimo: 8.0 (API 26)
+- Alvo: Android 15 (API 35)
+- APK assinado, tamanho e SHA-256: preencher somente depois de gerar e conferir o APK final.
+
+Página do app: <https://snoop-apps.pages.dev/#apps>
+
+## Novidades da 1.0.13
+
+Relato: no File Manager (`com.alphainventor.filemanager`) os anúncios continuavam aparecendo com o Snoop Blocker, mas sumiam usando o DNS privado `dns.adguard-dns.com`. A lista local já cobria os domínios principais do AdMob, então a correção fecha as brechas ao redor dela:
+
+- **DNS reforçado (AdGuard), ligado por padrão:** a lista local continua bloqueando primeiro, no aparelho. As consultas que ela libera são enviadas ao AdGuard DNS público (`94.140.14.14`/`94.140.15.15` e IPv6 equivalentes quando a rede tem IPv6 global), que filtra o que a lista estática não conhece. Se o AdGuard falhar, o app cai para o DNS da rede e depois para as reservas públicas. O interruptor fica em **MOSTRAR + OPÇÕES > DIAGNÓSTICO**; desligado, volta ao comportamento anterior (só DNS da rede/reservas). Nenhuma consulta vai para servidor do autor, mas no modo reforçado as consultas liberadas vão ao AdGuard — isso está dito na tela.
+- **DNS também por IPv6:** a VPN ganha endereço/DNS virtual IPv6 (`fd10:111:222::2`/`fd10:111:222::1`) com rota só para o servidor virtual `/128`. Não há rota padrão IPv6: o restante do tráfego IPv6, inclusive redes móveis IPv6/464XLAT, segue pela rede de baixo. Se o aparelho recusar o IPv6, o app volta ao desenho IPv4 + `allowFamily(AF_INET6)`.
+- **CNAME cloaking:** se a resposta do upstream apontar (CNAME/DNAME) para um domínio da lista local ou dos bloqueios personalizados, ela é substituída por NXDOMAIN. Exceções são respeitadas tanto no nome consultado quanto no alvo.
+- **Lista suplementar:** `snoop-dns-extra.txt` adiciona hosts móveis/Google que faltavam (ex.: `ads.google.com`, `pagead.l.google.com`, `adservices.google.com`) e endpoints DoH públicos conhecidos, sem bloquear `google.com`/`googleapis.com` inteiros. Total: **206.534 domínios**.
+- Limite que continua: DoH com IP fixo dentro do app, anúncio servido pelo mesmo domínio do conteúdo e DNS privado do Android configurado com nome ainda podem passar por fora de um bloqueio por DNS.
+
 ## Release 1.0.12
 
 - APK assinado: `dist/SnoopBlocker-1.0.12.apk`
@@ -321,8 +341,8 @@ O APK de debug **não** é publicado. A release usa a mesma keystore do Snoop Ga
 
 ### Base da versão
 
-- Lista principal com **206.327 domínios**, embutida no APK.
-- VPN local com TUN `10.111.222.2/32` e DNS `10.111.222.1`; somente consultas DNS passam pelo app.
+- Lista principal + suplemento com **206.534 domínios**, embutidos no APK.
+- VPN local com TUN `10.111.222.2/32` + `fd10:111:222::2/128` e DNS virtual `10.111.222.1` + `fd10:111:222::1` (rotas só para os servidores virtuais); somente consultas DNS passam pelo app.
 - Foreground service `specialUse`, notificação persistente, `START_STICKY` e `stopWithTask=false`.
 - Reativação após boot/desbloqueio quando `auto_start=true`.
 - Exceções e bloqueios personalizados por domínio e subdomínios.
@@ -431,7 +451,7 @@ Emulador Android 14 (API 34), `emulator-5556`:
 
 - Bloqueio por **domínio/DNS**, não por elemento visual.
 - Não remove anúncios internos do YouTube nem anúncios servidos pelo mesmo domínio do site.
-- Apps com DNS próprio (DoH) ou IP fixo podem escapar.
+- Apps com DoH por IP fixo podem escapar; endpoints DoH públicos conhecidos são bloqueados por nome.
 - DNS via TCP ainda não é tratado; consultas UDP são o foco.
 - O Private DNS do Android pode interferir; se necessário, deixe em Automático/Desligado.
 - Em Wi-Fi com portal de login (hotel, aeroporto, faculdade), o Android exige desligar a VPN para concluir o login. O app orienta esse procedimento; não é possível abrir o portal por dentro da VPN.
